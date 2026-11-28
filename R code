@@ -1,0 +1,1809 @@
+# =====================================================================
+# Full analysis pipeline (run from top to bottom; finished steps are skipped)
+#   step00  download the data, build spells of unchanged negotiated minimum rates
+#   step01  discrete-time hazard models and the empirical hazard
+#   step02  calendar-month and year effects, cumulative inflation, recording-lag
+#           window, size of changes
+#   step03  exact cumulative inflation, country-specific slopes,
+#           leave-one-country-out
+#   step04  indexation regimes, wild cluster restricted score bootstrap
+#   step05  randomization inference for few treated clusters, sparse-country check
+#   step06  Cyprus coded as having no indexation before 2018
+#   step07  sample flow, France and statutory minimum wage controls, size models,
+#           regime-specific calendar-month effects, inflation lags
+#   step08  main models (window to December 2024), wild bootstrap intervals,
+#           country-equal weights, data for Figures 1-3
+#   step09  leave-one-country-out by regime, descriptives, extended duration bins,
+#           trimming, weighted bootstrap, VIF, country slopes for Figure 3
+#   step10  large changes behind the size results
+#   step11  series outside the main window, Netherlands variants, unit changes,
+#           full coefficients, quarterly probabilities, prediction intervals
+#   step12  France as a separate regime, control function, logit link,
+#           January share, window to September 2024
+#   step13  probabilities by year and quarter, data coverage, descriptives by
+#           regime, size model variants
+#   Figures 1-3 are drawn at the end of every run
+# Data : Eurofound database on minimum wages for low-paid workers in
+#        collective agreements (2025 update), Eurostat HICP (prc_hicp_manr)
+# Output (output/): step00_summary.xlsx, step00_spells.csv,
+#                   step00_spell_months.csv, step01_models.xlsx,
+#                   step02_robustness.xlsx, step03_results.xlsx, step04_regimes.xlsx,
+#                   step05_randomization.xlsx, step06_cyprus.xlsx, step07_revision.xlsx,
+#                   step08_main.xlsx, step09_review2.xlsx,
+#                   step10_size_tails.xlsx, step11_review3.xlsx,
+#                   step12_review4.xlsx, step13_review5.xlsx
+# Figures (figures/): fig1_hazard_duration, fig2_pred_hazard, fig3_country_slopes (PNG, TIFF, PDF; 1200 dpi)
+# =====================================================================
+
+options(stringsAsFactors = FALSE, timeout = 600)       # long timeout for downloads
+
+# ---- 0. Folders -------------------------------------------------------
+# Set base_dir to the local project folder before running (data/, output/, figures/ and tables/ are created inside it).
+base_dir <- "C:/Users/Alper.Tosun/Desktop/cru130/paper_wagefloor"              # main machine
+if (!dir.exists(dirname(base_dir))) base_dir <- "C:/Users/autos/OneDrive/Desktop/cru130/paper_wagefloor"  # backup machine
+for (d in c("data", "output", "figures", "tables"))                          # only these four
+  if (!dir.exists(file.path(base_dir, d))) dir.create(file.path(base_dir, d), recursive = TRUE)
+data_dir <- file.path(base_dir, "data")                # raw downloads
+out_dir  <- file.path(base_dir, "output")              # tables/csv produced by steps
+
+# ---- 1. Packages ------------------------------------------------------
+pkgs <- c("data.table", "readxl", "openxlsx", "eurostat", "curl", "lme4", "sandwich", "ggplot2", "MASS")
+for (p in pkgs) if (!requireNamespace(p, quietly = TRUE)) install.packages(p)  # install if absent
+library(data.table)                                    # main data tool
+
+# ---- 2. Helpers -------------------------------------------------------
+fix_utf8 <- function(s) {                              # repair invalid UTF-8 strings
+  s  <- as.character(s)
+  s2 <- iconv(s, from = "UTF-8", to = "UTF-8", sub = "")             # drop broken bytes
+  bad <- is.na(s2) & !is.na(s)
+  if (any(bad)) s2[bad] <- iconv(s[bad], from = "latin1", to = "UTF-8", sub = "")  # latin1 fallback
+  enc2utf8(s2)
+}
+clean_names <- function(x) {                           # "c_date - Year" -> "c_date_year"
+  x <- tolower(gsub("[^A-Za-z0-9]+", "_", fix_utf8(x)))
+  gsub("^_|_$", "", x)
+}
+fix_chars <- function(dt) {                            # repair every text column
+  for (v in names(dt)) if (is.character(dt[[v]])) set(dt, j = v, value = fix_utf8(dt[[v]]))
+  dt
+}
+parse_month <- function(m) {                           # "February" or "2" -> 2
+  m <- trimws(as.character(m))
+  k <- match(substr(tolower(m), 1, 3), tolower(month.abb))           # month name
+  n <- suppressWarnings(as.integer(m))                               # month number
+  ifelse(is.na(k), n, k)
+}
+ym_lab <- function(ym) sprintf("%d-%02d", ym %/% 12, ym %% 12 + 1)    # month index -> "2022-10"
+is_xlsx <- function(f) file.exists(f) && file.size(f) > 1e5 &&
+  identical(readBin(f, "raw", 2), as.raw(c(0x50, 0x4b)))             # real xlsx starts with "PK"
+
+# ---- 3. Download wage-floor database (skipped if already there) -------
+mw_url  <- "https://a.storyblok.com/f/279033/x/5d93553ab8/2025update_ca_mwdatabase_downloaddataset.xlsx"
+mw_file <- file.path(data_dir, "eurofound_mw_database_2025update.xlsx")
+if (!is_xlsx(mw_file)) {
+  # Approach A: base R download
+  try(download.file(mw_url, mw_file, mode = "wb", quiet = TRUE), silent = TRUE)
+  # Approach B: curl package
+  if (!is_xlsx(mw_file)) try(curl::curl_download(mw_url, mw_file, quiet = TRUE), silent = TRUE)
+  if (!is_xlsx(mw_file)) stop("Download failed. Download the dataset manually from ",
+                              "https://www.eurofound.europa.eu/surveys-and-data/minimum-wage-database ",
+                              "and save it as: ", mw_file)
+}
+
+# ---- 4. Read sheets ----------------------------------------------------
+read_sheet <- function(sh) {
+  d <- tryCatch(readxl::read_excel(mw_file, sheet = sh, guess_max = 1e6),          # Approach A
+                error = function(e) NULL)
+  if (is.null(d)) d <- tryCatch(openxlsx::read.xlsx(mw_file, sheet = sh, check.names = FALSE),  # Approach B
+                                error = function(e) NULL)
+  if (is.null(d)) stop("Could not read sheet: ", sh)
+  d <- as.data.table(d)
+  setnames(d, clean_names(names(d)))                   # tidy column names
+  fix_chars(d)
+}
+rates <- read_sheet("Rates")                           # monthly rate observations
+agr   <- read_sheet("CollectiveAgreements")            # agreement metadata
+nace  <- read_sheet("NACE")                            # NACE codes per agreement
+
+for (dt in list(rates, agr, nace)) dt[, c_identifier_pbi := as.character(c_identifier_pbi)]  # same id type everywhere
+
+need <- c("c_identifier_pbi", "c_colagr_series", "c_type_new", "c_date_year", "c_date_month",
+          "ratenegotiated", "value", "countryname", "smwapplies")
+miss <- setdiff(need, names(rates))
+if (length(miss)) stop("Missing columns in Rates: ", paste(miss, collapse = ", "))
+
+# ---- 5. Monthly index and series id -----------------------------------
+rates[, year  := as.integer(c_date_year)]              # calendar year
+rates[, month := parse_month(c_date_month)]            # calendar month 1..12
+rates[, ym    := year * 12L + month - 1L]              # single month index
+rates[is.na(c_colagr_series) | c_colagr_series == "", c_colagr_series := "1"]
+rates[, sid   := paste(c_identifier_pbi, c_colagr_series, sep = "_")]   # one series per agreement part
+rates[, rate  := suppressWarnings(as.numeric(ratenegotiated))]         # negotiated rate
+rates[is.na(rate), rate := suppressWarnings(as.numeric(value))]        # fallback: original value
+rates[, country := countryname]
+
+# ---- 6. Country codes and automatic-indexation flag --------------------
+geo_map <- c(Austria = "AT", Belgium = "BE", Bulgaria = "BG", Croatia = "HR", Cyprus = "CY",
+             Czechia = "CZ", "Czech Republic" = "CZ", Denmark = "DK", Estonia = "EE",
+             Finland = "FI", France = "FR", Germany = "DE", Greece = "EL", Hungary = "HU",
+             Ireland = "IE", Italy = "IT", Latvia = "LV", Lithuania = "LT", Luxembourg = "LU",
+             Malta = "MT", Netherlands = "NL", Poland = "PL", Portugal = "PT", Romania = "RO",
+             Slovakia = "SK", Slovenia = "SI", Spain = "ES", Sweden = "SE", Norway = "NO")
+rates[, geo := unname(geo_map[country])]               # Eurostat geo code
+auto_index <- c("Belgium", "Luxembourg", "Malta", "Cyprus")   # automatic wage indexation (sensitivity flag)
+# indexation regime (coded from ECB, IMF and Eurofound sources):
+#   trigger  = inflation-threshold automatic uprating (BE, LU automatic wage indexation; FR SMIC 2% rule)
+#   calendar = partial cost-of-living adjustment on a fixed annual date (CY, MT)
+#   none     = no formal inflation mechanism for agreed minimum rates
+regime_of <- function(cn) fifelse(cn %in% c("Belgium", "Luxembourg", "France"), "trigger",
+                         fifelse(cn %in% c("Cyprus", "Malta"), "calendar", "none"))
+
+# ---- 7. HICP annual inflation (skipped if already there) ---------------
+hicp_file <- file.path(data_dir, "hicp_manr_cp00.csv")
+if (!file.exists(hicp_file)) {
+  hicp <- NULL
+  # Approach A: eurostat package
+  hicp <- tryCatch({
+    h <- eurostat::get_eurostat("prc_hicp_manr", filters = list(unit = "RCH_A", coicop = "CP00"),
+                                time_format = "date", cache = FALSE)
+    h <- as.data.table(h)
+    tcol <- intersect(c("TIME_PERIOD", "time"), names(h))[1]       # time column name differs by version
+    vcol <- intersect(c("values", "OBS_VALUE"), names(h))[1]
+    h[, .(geo = as.character(geo), date = as.Date(get(tcol)), infl = as.numeric(get(vcol)))]
+  }, error = function(e) { message("Approach A (eurostat) failed: ", conditionMessage(e)); NULL })
+  # Approach B: Eurostat SDMX-CSV API
+  if (is.null(hicp) || !nrow(hicp)) hicp <- tryCatch({
+    u <- paste0("https://ec.europa.eu/eurostat/api/dissemination/sdmx/2.1/data/",
+                "prc_hicp_manr/M.RCH_A.CP00.?format=SDMX-CSV&startPeriod=2014-01")
+    h <- fread(u, encoding = "UTF-8")
+    h[, .(geo = as.character(geo), date = as.Date(paste0(TIME_PERIOD, "-01")), infl = as.numeric(OBS_VALUE))]
+  }, error = function(e) { message("Approach B (SDMX) failed: ", conditionMessage(e)); NULL })
+  if (is.null(hicp) || !nrow(hicp)) stop("HICP download failed with both approaches.")
+  fwrite(hicp, hicp_file, bom = TRUE)
+}
+hicp <- fread(hicp_file, encoding = "UTF-8")
+hicp[, date := as.Date(date)]
+hicp[, ym := as.integer(format(date, "%Y")) * 12L + as.integer(format(date, "%m")) - 1L]
+hicp <- hicp[!is.na(infl), .(geo, ym, infl)]
+
+# analysis window ends where both sources have data (old HICP series is frozen at 2025-12)
+end_ym <- min(max(rates$ym, na.rm = TRUE), max(hicp$ym))
+message("Analysis window: 2015-01 to ", ym_lab(end_ym))
+
+# ---- 8. Agreement attributes ------------------------------------------
+agr_x <- agr[, .(c_identifier_pbi, level = bargaininglevel, sector_txt = c_originalsector)]
+agr_x <- unique(agr_x, by = "c_identifier_pbi")
+code_col <- intersect(c("code", "nace", "nace_code"), names(nace))[1]
+if (is.na(code_col)) nace[, textile := FALSE] else
+  nace[, textile := grepl("^\\s*C?\\s*1[345](\\.|\\s|$)", as.character(get(code_col)))]  # NACE 13-15
+tex <- nace[, .(textile = any(textile)), by = c_identifier_pbi]
+
+# ---- 9. Build spells of unchanged minimum rates -----------------------
+mw <- rates[c_type_new == "Minimum" & !is.na(rate) & rate > 0 & !is.na(ym) & ym <= end_ym,   # zero/placeholder rates dropped
+            .(sid, id = c_identifier_pbi, country, geo, ym, rate, smw = suppressWarnings(as.integer(smwapplies)))]
+mw <- unique(mw, by = c("sid", "ym"))                  # one row per series-month
+setorder(mw, sid, ym)
+mw[, gap  := c(TRUE, diff(ym) > 1L), by = sid]          # first row or missing months -> new block
+mw[, prev := shift(rate), by = sid]                    # previous month rate
+mw[, chg  := !gap & !is.na(prev) & abs(rate - prev) > 1e-6 * pmax(abs(prev), 1)]  # rate change (no division, never NA)
+mw[, spell := cumsum(gap | chg), by = sid]             # spell counter
+mw[, next_chg := shift(chg, type = "lead", fill = FALSE), by = sid]   # does the next month change?
+
+sp <- mw[, .(id = id[1], country = country[1], geo = geo[1],
+             start = min(ym), end = max(ym), dur = .N,
+             event = as.integer(next_chg[.N]),         # 1 = spell ended by a change, 0 = censored
+             left_cens = as.integer(!chg[1]),          # 1 = start not observed (first spell or after gap)
+             rate = rate[1], smw_share = mean(smw == 1L, na.rm = TRUE)),
+         by = .(sid, spell)]
+sp[, next_rate  := shift(rate, type = "lead"), by = sid]
+sp[, pct_change := fifelse(event == 1L, 100 * (next_rate / rate - 1), NA_real_)]  # size of change (%)
+sp[, auto_index := as.integer(country %in% auto_index)]
+sp <- merge(sp, agr_x, by.x = "id", by.y = "c_identifier_pbi", all.x = TRUE)
+sp <- merge(sp, tex,   by.x = "id", by.y = "c_identifier_pbi", all.x = TRUE)
+sp[is.na(textile), textile := FALSE]
+sp[, `:=`(start_lab = ym_lab(start), end_lab = ym_lab(end))]
+
+# ---- 10. Spell-month table for discrete-time hazard models -------------
+pm <- sp[left_cens == 0L, .(d = seq_len(dur), ym = start + seq_len(dur) - 1L),
+         by = .(sid, spell, id, country, geo, event, dur, auto_index, textile, level)]
+pm[, y := as.integer(event %in% 1L & d == dur)]        # 1 in the month before the change
+pm <- merge(pm, hicp, by = c("geo", "ym"), all.x = TRUE)   # add inflation of that month
+pm <- merge(pm, hicp[, .(geo, ym = ym + 1L, infl_l1 = infl)], by = c("geo", "ym"), all.x = TRUE)  # previous month inflation
+pm[, infl_band := cut(infl, c(-Inf, 2, 5, 10, Inf), right = FALSE,
+                      labels = c("<2", "2-5", "5-10", ">=10"))]
+setorder(pm, sid, spell, d)
+
+# ---- 11. Summary tables -----------------------------------------------
+checks <- data.table(
+  item = c("Rates rows", "Agreements", "Minimum series", "Countries", "Window end",
+           "Spells (all)", "Spells with known start", "Completed spells (known start)",
+           "Spell-months", "Countries without HICP"),
+  value = c(nrow(rates), uniqueN(agr$c_identifier_pbi), uniqueN(mw$sid), uniqueN(mw$country),
+            ym_lab(end_ym), nrow(sp), sp[left_cens == 0L, .N], sp[left_cens == 0L & event == 1L, .N],
+            nrow(pm), paste(sort(unique(mw[is.na(geo) | !geo %in% hicp$geo, country])), collapse = "; ")))
+
+has_max <- rates[c_type_new == "Maximum", .(has_max = any(!is.na(rate))), by = .(id = c_identifier_pbi)]
+by_country <- sp[, .(series = uniqueN(sid), spells_known_start = sum(left_cens == 0L),
+                     completed = sum(left_cens == 0L & event == 1L),
+                     median_dur_completed = as.numeric(median(dur[left_cens == 0L & event == 1L])),
+                     mean_pct_change = round(mean(pct_change, na.rm = TRUE), 2),
+                     textile_series = uniqueN(sid[textile]),
+                     auto_index = auto_index[1]), by = country]
+by_country <- merge(by_country,
+                    merge(unique(sp[, .(id, country)]), has_max, by = "id", all.x = TRUE)[
+                      , .(share_agreements_with_max = round(mean(has_max %in% TRUE), 3)), by = country],
+                    by = "country", all.x = TRUE)
+setorder(by_country, country)
+
+haz_d <- pm[d <= 60, .(at_risk = .N, events = sum(y)), by = d][, hazard := round(events / at_risk, 4)]
+setorder(haz_d, d)                                     # spikes at 12/24 = Taylor-type contracts
+
+pm[, d_group := cut(d, c(0, 11, 12, 23, 24, Inf), labels = c("1-11", "12", "13-23", "24", "25+"))]
+haz_infl <- pm[!is.na(infl_band), .(at_risk = .N, events = sum(y)), by = .(infl_band, d_group)][
+  , hazard := round(events / at_risk, 4)]
+setorder(haz_infl, infl_band, d_group)
+
+haz_year <- pm[, .(at_risk = .N, events = sum(y), mean_infl = round(mean(infl, na.rm = TRUE), 2)),
+               by = .(year = ym %/% 12L)][, hazard := round(events / at_risk, 4)]
+setorder(haz_year, year)
+
+cal_month <- sp[event == 1L, .(changes = .N), by = .(month = (end + 1L) %% 12L + 1L)]   # month of new rate
+setorder(cal_month, month)
+
+stale <- mw[, .(longest_unchanged = max(rle(rate)$lengths), last_obs = ym_lab(max(ym))), by = .(sid, country)]
+stale_sum <- stale[, .(series = .N, share_24m_plus = round(mean(longest_unchanged >= 24), 3),
+                       share_36m_plus = round(mean(longest_unchanged >= 36), 3)), by = country]
+setorder(stale_sum, country)
+
+# ---- 12. Write outputs -------------------------------------------------
+wb <- openxlsx::createWorkbook()
+add <- function(name, x) { openxlsx::addWorksheet(wb, name); openxlsx::writeData(wb, name, x) }
+add("checks", checks)
+add("by_country", by_country)
+add("hazard_by_duration", haz_d)
+add("hazard_by_inflation", haz_infl)
+add("hazard_by_year", haz_year)
+add("changes_by_month", cal_month)
+add("stale_series", stale_sum)
+openxlsx::saveWorkbook(wb, file.path(out_dir, "step00_summary.xlsx"), overwrite = TRUE)
+
+fwrite(sp, file.path(out_dir, "step00_spells.csv"), bom = TRUE)          # one row per spell
+fwrite(pm, file.path(out_dir, "step00_spell_months.csv"), bom = TRUE)    # one row per spell-month
+message("Done. Files in: ", out_dir)
+
+# =====================================================================
+# step01: Discrete-time hazard models of wage-floor changes
+# Unit: spell-month with known spell start; outcome y = 1 if the rate
+#       changes next month. Complementary log-log link (grouped Cox).
+# =====================================================================
+
+dat <- copy(pm[!is.na(infl_l1)])                       # months with inflation information
+dat[, dbin := cut(d, c(0, 5, 6, 11, 12, 23, 24, Inf),
+                  labels = c("1-5", "6", "7-11", "12", "13-23", "24", "25+"))]   # duration profile (Taylor spikes)
+dat[, anniv := as.integer(d %% 12L == 0L)]             # 12, 24, 36... months = contract anniversary
+dat[, level2 := fifelse(grepl("^National industry", level), "national_sector",
+                fifelse(grepl("^Enterprise", level), "company",
+                fifelse(grepl("^Regional", level), "regional", "other")))]   # bargaining level
+dat[is.na(level2), level2 := "other"]
+dat[, level2 := relevel(factor(level2), ref = "national_sector")]
+dat[, infl_c := infl_l1 / 5]                           # coefficient = effect of +5 percentage points
+dat[, country := factor(country)]
+dat[, sid := factor(sid)]
+
+# model formulas
+f_base <- y ~ dbin + infl_c + level2 + textile
+f_int  <- y ~ dbin + infl_c + infl_c:anniv + level2 + textile    # does inflation work off-anniversary?
+
+fit_one <- function(f, d, label) {
+  # Approach A: GLMM with country and series random intercepts
+  m <- tryCatch(lme4::glmer(update(f, . ~ . + (1 | country) + (1 | sid)), data = d,
+                            family = binomial(link = "cloglog"), nAGQ = 0,
+                            control = lme4::glmerControl(optimizer = "bobyqa")),
+                error = function(e) { message(label, " Approach A failed: ", conditionMessage(e)); NULL })
+  if (!is.null(m)) {
+    co <- summary(m)$coefficients
+    return(data.table(model = label, approach = "A: GLMM (1|country)+(1|series)", term = rownames(co),
+                      est = co[, 1], se = co[, 2], n = nrow(d), events = sum(d$y)))
+  }
+  # Approach B: pooled cloglog GLM with country-clustered standard errors
+  g <- glm(f, data = d, family = binomial(link = "cloglog"))
+  V <- sandwich::vcovCL(g, cluster = d$country)   # cluster vector, not formula (works inside functions)
+  data.table(model = label, approach = "B: GLM, country-clustered SE", term = names(coef(g)),
+             est = coef(g), se = sqrt(diag(V)), n = nrow(d), events = sum(d$y))
+}
+
+run_step01 <- !file.exists(file.path(out_dir, "step01_models.xlsx"))   # skip if already done
+if (run_step01) {
+res <- rbindlist(list(
+  fit_one(f_base, dat, "M1 all countries"),
+  fit_one(f_int,  dat, "M2 inflation x anniversary"),
+  fit_one(f_base, dat[auto_index == 0L], "M3 excl. auto-indexation countries"),
+  fit_one(f_base, dat[!country %in% c("Greece", "Romania")], "M4 excl. Greece, Romania")))
+res[, `:=`(HR = round(exp(est), 3), lo95 = round(exp(est - 1.96 * se), 3),
+           hi95 = round(exp(est + 1.96 * se), 3), p = signif(2 * pnorm(-abs(est / se)), 3))]
+
+# predicted monthly hazard by duration at 1%, 5%, 10% inflation (pooled GLM, for reading only)
+g2 <- glm(f_int, data = dat, family = binomial(link = "cloglog"))
+nd <- CJ(d = 1:48, infl_l1 = c(1, 5, 10))
+nd[, dbin := cut(d, c(0, 5, 6, 11, 12, 23, 24, Inf), labels = levels(dat$dbin))]
+nd[, `:=`(anniv = as.integer(d %% 12L == 0L), infl_c = infl_l1 / 5,
+          level2 = factor("national_sector", levels = levels(dat$level2)), textile = FALSE)]
+nd[, hazard := round(predict(g2, newdata = nd, type = "response"), 4)]
+pred <- dcast(nd, d ~ paste0("infl_", infl_l1), value.var = "hazard")
+
+wb1 <- openxlsx::createWorkbook()
+openxlsx::addWorksheet(wb1, "coefficients"); openxlsx::writeData(wb1, "coefficients", res)
+openxlsx::addWorksheet(wb1, "pred_hazard");  openxlsx::writeData(wb1, "pred_hazard", pred)
+openxlsx::saveWorkbook(wb1, file.path(out_dir, "step01_models.xlsx"), overwrite = TRUE)
+
+message("step01 done.")
+} else message("step01 skipped (step01_models.xlsx exists).")
+
+# =====================================================================
+# step02: Robustness of the inflation effect + size of changes
+#   M5  calendar-month effects (January renewals)
+#   M6  calendar-month + year effects (inflation identified from within-country changes relative to common year effects)
+#   M7  cumulative inflation since the last change (price erosion) instead of current rate
+#   M8  M6 with window ending 2024-12 (2025 shows a recording lag)
+#   Intensive margin: size of the change vs cumulative inflation
+# Expected run time: about 5-15 minutes (four GLMMs on ~60k rows).
+# =====================================================================
+
+d2 <- copy(dat)
+setorder(d2, sid, spell, d)
+d2[, cal_m  := factor((ym + 1L) %% 12L + 1L)]           # month in which a new rate would start
+d2[, year_f := factor((ym + 1L) %/% 12L)]               # calendar year of that month
+d2[, cum_infl := cumsum(infl_l1 / 12), by = .(sid, spell)]   # approx. % price rise since last change
+d2[, cum_c := cum_infl / 5]                             # per +5 percentage points
+
+f5 <- y ~ dbin + infl_c + level2 + textile + cal_m
+f6 <- y ~ dbin + infl_c + level2 + textile + cal_m + year_f
+f7 <- y ~ dbin + cum_c  + level2 + textile + cal_m + year_f
+end_main <- 2024L * 12L + 11L                           # 2024-12
+
+if (!file.exists(file.path(out_dir, "step02_robustness.xlsx"))) {   # skip if already done
+res2 <- rbindlist(list(
+  fit_one(f5, d2, "M5 + calendar month"),
+  fit_one(f6, d2, "M6 + calendar month + year"),
+  fit_one(f7, d2, "M7 cumulative inflation (+ month + year)"),
+  fit_one(f6, d2[ym < end_main], "M8 M6, window to 2024-12")))
+res2[, `:=`(HR = round(exp(est), 3), lo95 = round(exp(est - 1.96 * se), 3),
+            hi95 = round(exp(est + 1.96 * se), 3), p = signif(2 * pnorm(-abs(est / se)), 3))]
+key2 <- res2[term %in% c("infl_c", "cum_c")]            # inflation terms only
+
+# ---- Intensive margin: how large is the change? -----------------------
+endrow <- d2[y == 1L, .(sid = as.character(sid), spell, cum_infl, infl_l1, dur = d, country, auto_index, level2)]
+ev <- merge(endrow, sp[, .(sid, spell, pct_change)], by = c("sid", "spell"))
+ev <- ev[is.finite(pct_change) & pct_change > -50]
+q <- quantile(ev$pct_change, c(0.01, 0.99))
+ev[, pct_w := pmin(pmax(pct_change, q[1]), q[2])]        # winsorised at 1% / 99%
+ev[, cum_c := cum_infl / 5]
+ev[, country := factor(country)]
+
+im_A <- tryCatch({                                     # Approach A: mixed model, country intercept
+  m <- lme4::lmer(pct_w ~ cum_c + log(dur) + level2 + (1 | country), data = ev)
+  co <- summary(m)$coefficients
+  data.table(approach = "A: LMM (1|country)", term = rownames(co), est = co[, 1], se = co[, 2])
+}, error = function(e) NULL)
+g_im <- lm(pct_w ~ cum_c + log(dur) + level2 + country, data = ev)   # Approach B: country FE, clustered SE
+V_im <- sandwich::vcovCL(g_im, cluster = ev$country)
+im_B <- data.table(approach = "B: OLS country FE, clustered SE", term = names(coef(g_im)),
+                   est = coef(g_im), se = sqrt(diag(V_im)))
+im <- rbindlist(list(im_A, im_B[!grepl("^country", term)]))
+im[, `:=`(lo95 = est - 1.96 * se, hi95 = est + 1.96 * se, p = signif(2 * pnorm(-abs(est / se)), 3), n = nrow(ev))]
+
+# ---- Write -----------------------------------------------------------
+wb2 <- openxlsx::createWorkbook()
+openxlsx::addWorksheet(wb2, "inflation_terms");   openxlsx::writeData(wb2, "inflation_terms", key2)
+openxlsx::addWorksheet(wb2, "all_coefficients");  openxlsx::writeData(wb2, "all_coefficients", res2)
+openxlsx::addWorksheet(wb2, "size_of_change");    openxlsx::writeData(wb2, "size_of_change", im)
+openxlsx::saveWorkbook(wb2, file.path(out_dir, "step02_robustness.xlsx"), overwrite = TRUE)
+message("step02 done.")
+} else message("step02 skipped (step02_robustness.xlsx exists).")
+
+# =====================================================================
+# step03: Exact cumulative inflation (HICP index), timing vs size,
+#         country-specific inflation slopes, leave-one-country-out,
+#         Figures 2-3
+# Expected run time: about 10-20 minutes (two GLMMs incl. one random slope).
+# =====================================================================
+
+fig_dir <- file.path(base_dir, "figures")              # figure folder
+library(ggplot2)
+
+# ---- HICP index (2015 = 100), skipped if already downloaded -----------
+idx_file <- file.path(data_dir, "hicp_midx_cp00.csv")
+if (!file.exists(idx_file)) {
+  idx <- tryCatch({                                    # Approach A: eurostat package
+    h <- as.data.table(eurostat::get_eurostat("prc_hicp_midx", filters = list(unit = "I15", coicop = "CP00"),
+                                              time_format = "date", cache = FALSE))
+    tcol <- intersect(c("TIME_PERIOD", "time"), names(h))[1]
+    vcol <- intersect(c("values", "OBS_VALUE"), names(h))[1]
+    h[, .(geo = as.character(geo), date = as.Date(get(tcol)), p = as.numeric(get(vcol)))]
+  }, error = function(e) { message("Index Approach A failed: ", conditionMessage(e)); NULL })
+  if (is.null(idx) || !nrow(idx)) idx <- tryCatch({    # Approach B: SDMX-CSV API
+    u <- paste0("https://ec.europa.eu/eurostat/api/dissemination/sdmx/2.1/data/",
+                "prc_hicp_midx/M.I15.CP00.?format=SDMX-CSV&startPeriod=2014-01")
+    h <- fread(u, encoding = "UTF-8")
+    h[, .(geo = as.character(geo), date = as.Date(paste0(TIME_PERIOD, "-01")), p = as.numeric(OBS_VALUE))]
+  }, error = function(e) { message("Index Approach B failed: ", conditionMessage(e)); NULL })
+  if (is.null(idx) || !nrow(idx)) stop("HICP index download failed with both approaches.")
+  fwrite(idx, idx_file, bom = TRUE)
+}
+idx <- fread(idx_file, encoding = "UTF-8")
+idx[, date := as.Date(date)]
+idx[, ym := as.integer(format(date, "%Y")) * 12L + as.integer(format(date, "%m")) - 1L]
+idx <- idx[!is.na(p), .(geo, ym, p)]
+
+# exact % price rise from the month before the spell start to the previous month
+d3 <- copy(d2)
+d3[, start_ym := ym - d + 1L]                           # first month of the spell
+d3 <- merge(d3, idx[, .(geo, start_ym = ym + 1L, p0 = p)], by = c("geo", "start_ym"), all.x = TRUE)  # index month before start
+d3 <- merge(d3, idx[, .(geo, ym = ym + 1L, p1 = p)], by = c("geo", "ym"), all.x = TRUE)              # index previous month
+d3[, cum_exact := 100 * (p1 / p0 - 1)]
+d3[, cumx_c := cum_exact / 5]                           # per +5 percentage points
+d3 <- d3[!is.na(cumx_c)]
+setorder(d3, sid, spell, d)
+
+run_step03 <- !file.exists(file.path(out_dir, "step03_results.xlsx"))   # skip heavy part if done
+if (run_step03) {
+# ---- M9: current vs cumulative inflation together (timing) ------------
+f9 <- y ~ dbin + infl_c + cumx_c + level2 + textile + cal_m + year_f
+r9 <- fit_one(f9, d3, "M9 current + exact cumulative inflation")
+
+# ---- M10: country-specific inflation slopes (random slope) ------------
+slopes <- tryCatch({                                    # Approach A: GLMM random slope by country
+  m10 <- lme4::glmer(y ~ dbin + infl_c + level2 + textile + cal_m + year_f +
+                       (1 + infl_c | country) + (1 | sid), data = d3,
+                     family = binomial(link = "cloglog"), nAGQ = 0,
+                     control = lme4::glmerControl(optimizer = "bobyqa"))
+  re <- lme4::ranef(m10, condVar = TRUE)$country
+  pv <- attr(re, "postVar")                            # conditional variances
+  b  <- lme4::fixef(m10)["infl_c"]
+  data.table(country = rownames(re), approach = "A: GLMM random slope",
+             slope = b + re[, "infl_c"], se = sqrt(pv[2, 2, ]))
+}, error = function(e) { message("M10 Approach A failed: ", conditionMessage(e)); NULL })
+if (is.null(slopes)) {                                  # Approach B: country-by-country GLM
+  slopes <- rbindlist(lapply(levels(droplevels(d3$country)), function(cn) {
+    dd <- d3[country == cn]
+    if (sum(dd$y) < 20) return(NULL)                    # too few changes
+    g <- tryCatch(glm(y ~ dbin + infl_c + cal_m, data = dd, family = binomial(link = "cloglog")),
+                  error = function(e) NULL)
+    if (is.null(g) || !"infl_c" %in% names(coef(g))) return(NULL)
+    data.table(country = cn, approach = "B: separate GLM", slope = coef(g)["infl_c"],
+               se = sqrt(diag(sandwich::vcovCL(g, cluster = dd$sid)))["infl_c"])
+  }))
+}
+slopes[, `:=`(HR = exp(slope), lo95 = exp(slope - 1.96 * se), hi95 = exp(slope + 1.96 * se))]
+slopes <- merge(slopes, d3[, .(n_changes = sum(y), mean_infl = mean(infl_l1)), by = .(country = as.character(country))],
+                by = "country")
+setorder(slopes, HR)
+
+# ---- Leave-one-country-out (fast pooled GLM, country-clustered SE) ----
+f_loo <- y ~ dbin + infl_c + level2 + textile + cal_m + year_f + country
+loo <- rbindlist(lapply(c("none", levels(droplevels(d3$country))), function(cn) {
+  dd <- if (cn == "none") d3 else d3[country != cn]
+  dd <- droplevels(dd)
+  g <- glm(f_loo, data = dd, family = binomial(link = "cloglog"))
+  v <- sqrt(diag(sandwich::vcovCL(g, cluster = dd$country)))["infl_c"]   # cluster vector
+  data.table(dropped = cn, HR = exp(coef(g)["infl_c"]),
+             lo95 = exp(coef(g)["infl_c"] - 1.96 * v), hi95 = exp(coef(g)["infl_c"] + 1.96 * v))
+}))
+
+# ---- Size of change vs exact cumulative inflation ----------------------
+ev3 <- merge(d3[y == 1L, .(sid = as.character(sid), spell, cum_exact, infl_l1, dur = d, country, auto_index, level2)],
+             sp[, .(sid, spell, pct_change)], by = c("sid", "spell"))
+ev3 <- ev3[is.finite(pct_change) & pct_change > -50]
+q3 <- quantile(ev3$pct_change, c(0.01, 0.99))
+ev3[, pct_w := pmin(pmax(pct_change, q3[1]), q3[2])]
+ev3[, country := factor(country)]
+size_fit <- function(dd, label) {
+  m <- tryCatch(lme4::lmer(pct_w ~ cum_exact + infl_l1 + log(dur) + level2 + (1 | country), data = dd),  # Approach A
+                error = function(e) NULL)
+  if (!is.null(m)) { co <- summary(m)$coefficients
+    return(data.table(sample = label, approach = "A: LMM", term = rownames(co), est = co[, 1], se = co[, 2], n = nrow(dd))) }
+  g <- lm(pct_w ~ cum_exact + infl_l1 + log(dur) + level2 + country, data = dd)                            # Approach B
+  V <- sandwich::vcovCL(g, cluster = dd$country)
+  data.table(sample = label, approach = "B: OLS country FE", term = names(coef(g)), est = coef(g),
+             se = sqrt(diag(V)), n = nrow(dd))[!grepl("^country", term)]
+}
+size3 <- rbindlist(list(size_fit(ev3, "all"),
+                        size_fit(ev3[auto_index == 0L], "excl. auto-indexation"),
+                        size_fit(ev3[!country %in% c("Greece", "Romania")], "excl. Greece, Romania")))
+size3[, `:=`(lo95 = est - 1.96 * se, hi95 = est + 1.96 * se, p = signif(2 * pnorm(-abs(est / se)), 3))]
+
+# ---- Figure 2: standardised predicted hazard by duration ---------------
+g6 <- glm(y ~ dbin + infl_c + level2 + textile + cal_m + year_f, data = d3, family = binomial(link = "cloglog"))
+std <- rbindlist(lapply(c(1, 5, 10), function(iv) {     # g-computation: same sample, inflation set to iv
+  nd <- copy(d3[d <= 36]); nd[, infl_c := iv / 5]
+  nd[, h := predict(g6, newdata = nd, type = "response")]
+  nd[, .(hazard = mean(h)), by = d][, inflation := paste0(iv, "%")]
+}))
+std[, inflation := factor(inflation, levels = c("1%", "5%", "10%"))]
+
+} else {                                                # reload step03 results for the figures
+  slopes <- as.data.table(openxlsx::read.xlsx(file.path(out_dir, "step03_results.xlsx"), sheet = "country_slopes"))
+  f2d    <- as.data.table(openxlsx::read.xlsx(file.path(out_dir, "step03_results.xlsx"), sheet = "fig2_data", check.names = FALSE))
+  std    <- melt(f2d, id.vars = "d", variable.name = "inflation", value.name = "hazard")
+  std[, inflation := factor(as.character(inflation), levels = c("1%", "5%", "10%"))]
+  setorder(slopes, HR)
+  message("step03 skipped (step03_results.xlsx exists); figures redrawn from saved results.")
+}
+
+
+# ---- Write -----------------------------------------------------------
+if (run_step03) {
+r9[, `:=`(HR = round(exp(est), 3), lo95 = round(exp(est - 1.96 * se), 3),
+          hi95 = round(exp(est + 1.96 * se), 3), p = signif(2 * pnorm(-abs(est / se)), 3))]
+wb3 <- openxlsx::createWorkbook()
+for (nm in c("M9_current_vs_cumulative", "country_slopes", "leave_one_country_out", "size_of_change", "fig2_data")) {
+  openxlsx::addWorksheet(wb3, nm)
+}
+openxlsx::writeData(wb3, "M9_current_vs_cumulative", r9[!grepl("^(cal_m|year_f|dbin|\\()", term)])
+openxlsx::writeData(wb3, "country_slopes", slopes)
+openxlsx::writeData(wb3, "leave_one_country_out", loo)
+openxlsx::writeData(wb3, "size_of_change", size3)
+openxlsx::writeData(wb3, "fig2_data", dcast(std, d ~ inflation, value.var = "hazard"))
+openxlsx::saveWorkbook(wb3, file.path(out_dir, "step03_results.xlsx"), overwrite = TRUE)
+message("step03 done.")
+}
+
+# =====================================================================
+# step04: Inflation sensitivity by indexation regime
+#   Pooled cloglog GLM with country fixed effects (+ duration, calendar
+#   month, year); country-clustered SE and wild cluster score bootstrap
+#   (Kline-Santos, Webb weights, B = 9999) for p-values with 26 clusters.
+#   Approach A GLMM (country/series random intercepts) as a check.
+# Expected run time: about 5-15 minutes.
+# =====================================================================
+
+B_boot <- 9999L                                         # same number of replications everywhere
+d4 <- copy(d3)
+d4[, regime := factor(regime_of(as.character(country)), levels = c("none", "trigger", "calendar"))]
+d4[, `:=`(infl_none = infl_c * (regime == "none"), infl_trig = infl_c * (regime == "trigger"),
+          infl_cal = infl_c * (regime == "calendar"))]  # regime-specific inflation slopes
+d4[, `:=`(x_trig = infl_c * (regime == "trigger"), x_cal = infl_c * (regime == "calendar"))]  # differences vs none
+d4[, `:=`(infl_beLU = infl_c * (country %in% c("Belgium", "Luxembourg")), infl_FR = infl_c * (country == "France"))]
+d4 <- droplevels(d4)
+
+# wild cluster restricted score bootstrap for one coefficient of a cloglog GLM
+wild_score <- function(dd, f, term, cl, B = B_boot, seed = 2026L) {
+  X <- model.matrix(f, dd); y <- dd$y
+  k <- match(term, colnames(X)); if (is.na(k)) return(NULL)
+  Xr <- X[, -k, drop = FALSE]
+  fr <- glm.fit(Xr, y, family = binomial(link = "cloglog"))        # restricted fit (H0: term = 0)
+  keep <- !is.na(fr$coefficients)                                  # drop aliased columns
+  Xr <- Xr[, keep, drop = FALSE]
+  fr <- glm.fit(Xr, y, family = binomial(link = "cloglog"), start = fr$coefficients[keep])
+  eta <- drop(Xr %*% fr$coefficients)
+  mu  <- pmin(pmax(1 - exp(-exp(eta)), 1e-10), 1 - 1e-10)
+  dmu <- exp(eta - exp(eta))                                        # d mu / d eta for cloglog
+  vv  <- mu * (1 - mu)
+  r   <- (y - mu) * dmu / vv                                        # score residual
+  w   <- dmu^2 / vv                                                 # working weight
+  Hkr <- crossprod(X[, k] * w, Xr)                                  # information blocks
+  Hrr <- crossprod(Xr * sqrt(w))
+  A   <- Hkr %*% solve(Hrr)
+  ci  <- X[, k] * r - drop((Xr * r) %*% t(A))                       # efficient score per observation
+  cg  <- rowsum(ci, cl)[, 1]                                        # cluster sums
+  T0  <- sum(cg)^2 / sum(cg^2)
+  set.seed(seed)
+  webb <- c(-sqrt(1.5), -1, -sqrt(0.5), sqrt(0.5), 1, sqrt(1.5))
+  V   <- matrix(sample(webb, length(cg) * B, replace = TRUE), nrow = length(cg))
+  cgv <- cg * V
+  Tb  <- colSums(cgv)^2 / colSums(cgv^2)
+  data.table(term = term, score_stat = T0, p_wild = mean(Tb >= T0), clusters = length(cg), B = B)
+}
+
+glm_cl <- function(dd, f, label) {                      # estimates with country-clustered SE
+  g <- glm(f, data = dd, family = binomial(link = "cloglog"))
+  V <- sandwich::vcovCL(g, cluster = dd$country)
+  tt <- grep("^infl|^x_", names(coef(g)), value = TRUE)
+  out <- data.table(model = label, term = tt, est = coef(g)[tt], se = sqrt(diag(V))[tt])
+  out[, `:=`(HR = exp(est), lo95 = exp(est - 1.96 * se), hi95 = exp(est + 1.96 * se),
+             p_cluster = 2 * pnorm(-abs(est / se)), n = nrow(dd), events = sum(dd$y))]
+  wb <- rbindlist(lapply(tt, function(t) wild_score(dd, f, t, dd$country)))
+  if (nrow(wb)) merge(out, wb, by = "term", all.x = TRUE) else out
+}
+
+ctrl <- "dbin + level2 + textile + cal_m + year_f + country"
+fP  <- as.formula(paste("y ~ infl_c +", ctrl))                                   # pooled
+fS  <- as.formula(paste("y ~ infl_none + infl_trig + infl_cal +", ctrl))         # slope per regime
+fD  <- as.formula(paste("y ~ infl_c + x_trig + x_cal +", ctrl))                  # differences vs none
+fS2 <- as.formula(paste("y ~ infl_none + infl_beLU + infl_FR + infl_cal +", ctrl))  # BE/LU and FR apart
+
+if (!file.exists(file.path(out_dir, "step04_regimes.xlsx"))) {   # skip if already done
+tab4 <- rbindlist(list(
+  glm_cl(d4, fP,  "P pooled"),
+  glm_cl(d4, fS,  "S slope by regime"),
+  glm_cl(d4, fD,  "D difference vs no indexation"),
+  glm_cl(d4, fS2, "S2 BE/LU and FR separately"),
+  glm_cl(d4[ym < end_main], fS, "S window to 2024-12")), fill = TRUE)
+
+# Approach A check: GLMM with country and series random intercepts
+gA <- fit_one(y ~ infl_none + infl_trig + infl_cal + dbin + level2 + textile + cal_m + year_f, d4,
+              "S slope by regime (GLMM check)")
+gA <- gA[grepl("^infl", term)]
+gA[, `:=`(HR = exp(est), lo95 = exp(est - 1.96 * se), hi95 = exp(est + 1.96 * se), p = 2 * pnorm(-abs(est / se)))]
+
+# Size of change: pass-through of cumulative inflation by regime
+if (!exists("ev3")) {                                   # rebuild if step03 was skipped
+  ev3 <- merge(d3[y == 1L, .(sid = as.character(sid), spell, cum_exact, infl_l1, dur = d, country, auto_index, level2)],
+               sp[, .(sid, spell, pct_change)], by = c("sid", "spell"))
+  ev3 <- ev3[is.finite(pct_change) & pct_change > -50]
+  q3 <- quantile(ev3$pct_change, c(0.01, 0.99))
+  ev3[, pct_w := pmin(pmax(pct_change, q3[1]), q3[2])]
+  ev3[, country := factor(country)]
+}
+ev4 <- copy(ev3)
+ev4[, regime := factor(regime_of(as.character(country)), levels = c("none", "trigger", "calendar"))]
+size4 <- tryCatch({                                     # Approach A: LMM
+  m <- lme4::lmer(pct_w ~ cum_exact:regime + regime + infl_l1 + log(dur) + level2 + (1 | country), data = ev4)
+  co <- summary(m)$coefficients
+  data.table(approach = "A: LMM", term = rownames(co), est = co[, 1], se = co[, 2])
+}, error = function(e) {                                # Approach B: OLS country FE, clustered SE
+  g <- lm(pct_w ~ cum_exact:regime + infl_l1 + log(dur) + level2 + country, data = ev4)
+  V <- sandwich::vcovCL(g, cluster = ev4$country)
+  data.table(approach = "B: OLS FE", term = names(coef(g)), est = coef(g), se = sqrt(diag(V)))
+})
+size4 <- size4[grepl("cum_exact|infl_l1", term)]
+size4[, `:=`(lo95 = est - 1.96 * se, hi95 = est + 1.96 * se, p = 2 * pnorm(-abs(est / se)), n = nrow(ev4))]
+
+regimes <- unique(d4[, .(country, regime)])[order(regime, country)]
+
+wb4 <- openxlsx::createWorkbook()
+for (nm in c("timing_by_regime", "glmm_check", "size_by_regime", "regime_coding")) openxlsx::addWorksheet(wb4, nm)
+openxlsx::writeData(wb4, "timing_by_regime", tab4)
+openxlsx::writeData(wb4, "glmm_check", gA)
+openxlsx::writeData(wb4, "size_by_regime", size4)
+openxlsx::writeData(wb4, "regime_coding", regimes)
+openxlsx::saveWorkbook(wb4, file.path(out_dir, "step04_regimes.xlsx"), overwrite = TRUE)
+message("step04 done.")
+} else message("step04 skipped (step04_regimes.xlsx exists).")
+
+# =====================================================================
+# step05: Randomization inference (RI) for the indexation regimes
+#   Only 3 threshold-triggered and 2 calendar-based countries -> cluster
+#   bootstrap is unreliable with so few treated clusters. RI reassigns the
+#   regime label to every possible set of countries of the same size and
+#   compares the observed statistic with this exact permutation distribution.
+#   Approach A: efficient score statistic from one restricted fit (no refitting).
+#   Approach B: refit the GLM for every assignment (slow: hours; only if Approach A fails).
+#   Size of change: OLS with country FE refitted for every assignment (fast).
+#   Also: sparse-country check (drop countries with < 15 rate changes).
+# Expected run time: about 5-10 minutes with Approach A.
+# =====================================================================
+
+if (!exists("ev3")) {                                   # rebuild if step03/04 were skipped
+  ev3 <- merge(d3[y == 1L, .(sid = as.character(sid), spell, cum_exact, infl_l1, dur = d, country, auto_index, level2)],
+               sp[, .(sid, spell, pct_change)], by = c("sid", "spell"))
+  ev3 <- ev3[is.finite(pct_change) & pct_change > -50]
+  q3 <- quantile(ev3$pct_change, c(0.01, 0.99))
+  ev3[, pct_w := pmin(pmax(pct_change, q3[1]), q3[2])]
+  ev3[, country := factor(country)]
+}
+
+run_step05 <- !file.exists(file.path(out_dir, "step05_randomization.xlsx"))   # skip if already done
+trig_obs <- c("Belgium", "France", "Luxembourg")
+cal_obs  <- c("Cyprus", "Malta")
+ctry_all <- sort(unique(as.character(d4$country)))
+
+ri_score <- function(dd, f_restr, treated_obs, pool) {  # Approach A: exact RI with score statistics
+  X  <- model.matrix(f_restr, dd); y <- dd$y
+  fr <- glm.fit(X, y, family = binomial(link = "cloglog"))
+  keep <- !is.na(fr$coefficients); X <- X[, keep, drop = FALSE]
+  fr <- glm.fit(X, y, family = binomial(link = "cloglog"), start = fr$coefficients[keep])
+  eta <- drop(X %*% fr$coefficients)
+  mu  <- pmin(pmax(1 - exp(-exp(eta)), 1e-10), 1 - 1e-10)
+  dmu <- exp(eta - exp(eta)); vv <- mu * (1 - mu)
+  r <- (y - mu) * dmu / vv; w <- dmu^2 / vv
+  cl <- as.character(dd$country)
+  Hinv <- solve(crossprod(X * sqrt(w)))
+  Rg <- rowsum(X * r, cl)                               # cluster score sums of nuisance columns
+  Wc <- rowsum(X * (dd$infl_c * w), cl)                 # per-country pieces of H[k, -k]
+  Sc <- rowsum(dd$infl_c * r, cl)[, 1]                  # per-country score of the tested column
+  ctry <- rownames(Rg)
+  stat_of <- function(S) {
+    Hk <- colSums(Wc[S, , drop = FALSE])
+    A  <- drop(Hk %*% Hinv)
+    cg <- ifelse(ctry %in% S, Sc[ctry], 0) - drop(Rg %*% A)   # efficient cluster scores
+    c(score = sum(cg), t = sum(cg) / sqrt(sum(cg^2)))
+  }
+  sets <- combn(pool, length(treated_obs), simplify = FALSE)
+  st <- t(vapply(sets, stat_of, numeric(2)))
+  obs <- stat_of(treated_obs)
+  data.table(statistic = c("score", "t"), observed = obs,
+             p_one_sided = c(mean(st[, 1] >= obs[1]), mean(st[, 2] >= obs[2])),
+             p_two_sided = c(mean(abs(st[, 1]) >= abs(obs[1])), mean(abs(st[, 2]) >= abs(obs[2]))),
+             permutations = length(sets), rank_of_observed = c(sum(st[, 1] >= obs[1]), sum(st[, 2] >= obs[2])))
+}
+
+ri_refit <- function(dd, f_restr_txt, treated_obs, pool) {   # Approach B: refit every assignment (slow)
+  message("RI Approach B: refitting the GLM for every assignment, this can take hours.")
+  sets <- combn(pool, length(treated_obs), simplify = FALSE)
+  est <- vapply(sets, function(S) {
+    dd[, x_perm := infl_c * (as.character(country) %in% S)]
+    coef(glm(as.formula(paste(f_restr_txt, "+ x_perm")), data = dd, family = binomial(link = "cloglog")))["x_perm"]
+  }, numeric(1))
+  dd[, x_perm := infl_c * (as.character(country) %in% treated_obs)]
+  obs <- coef(glm(as.formula(paste(f_restr_txt, "+ x_perm")), data = dd, family = binomial(link = "cloglog")))["x_perm"]
+  data.table(statistic = "coefficient", observed = obs, p_one_sided = mean(est >= obs),
+             p_two_sided = mean(abs(est) >= abs(obs)), permutations = length(sets), rank_of_observed = sum(est >= obs))
+}
+
+run_ri <- function(dd, rhs, treated_obs, pool, label) {
+  f_txt <- paste("y ~ infl_c +", rhs)
+  out <- tryCatch(ri_score(dd, as.formula(f_txt), treated_obs, pool),
+                  error = function(e) { message("RI Approach A failed: ", conditionMessage(e)); NULL })
+  if (is.null(out)) out <- ri_refit(copy(dd), f_txt, treated_obs, pool)
+  cbind(test = label, out)
+}
+
+if (run_step05) {
+pool_trig <- setdiff(ctry_all, cal_obs)                 # 24 countries -> choose(24, 3) = 2024 sets
+pool_cal  <- setdiff(ctry_all, trig_obs)                # 23 countries -> choose(23, 2) = 253 sets
+ri_tab <- rbindlist(list(
+  run_ri(d4, paste("x_cal +", ctrl),  trig_obs, pool_trig, "timing: threshold-triggered vs none"),
+  run_ri(d4, paste("x_trig +", ctrl), cal_obs,  pool_cal,  "timing: calendar-based vs none")))
+
+# ---- RI for the size of change (pass-through difference) --------------
+ev5 <- copy(ev3)
+ev5[, ctry := as.character(country)]
+ev5[, cal := as.integer(ctry %in% cal_obs)]
+size_coef <- function(S) {
+  ev5[, tr := as.integer(ctry %in% S)]
+  coef(lm(pct_w ~ cum_exact + cum_exact:tr + cum_exact:cal + infl_l1 + log(dur) + level2 + country, data = ev5))["cum_exact:tr"]
+}
+sets_t <- combn(pool_trig, 3, simplify = FALSE)
+perm_t <- vapply(sets_t, size_coef, numeric(1))
+obs_t  <- size_coef(trig_obs)
+ev5[, tr := as.integer(ctry %in% trig_obs)]
+size_coef_c <- function(S) {
+  ev5[, cl2 := as.integer(ctry %in% S)]
+  coef(lm(pct_w ~ cum_exact + cum_exact:cl2 + cum_exact:tr + infl_l1 + log(dur) + level2 + country, data = ev5))["cum_exact:cl2"]
+}
+sets_c <- combn(pool_cal, 2, simplify = FALSE)
+perm_c <- vapply(sets_c, size_coef_c, numeric(1))
+obs_c  <- size_coef_c(cal_obs)
+ri_size <- data.table(test = c("size: threshold-triggered vs none", "size: calendar-based vs none"),
+                      observed_diff = c(obs_t, obs_c),
+                      p_one_sided = c(mean(perm_t >= obs_t), mean(perm_c >= obs_c)),
+                      p_two_sided = c(mean(abs(perm_t) >= abs(obs_t)), mean(abs(perm_c) >= abs(obs_c))),
+                      permutations = c(length(sets_t), length(sets_c)))
+
+# ---- Sparse-country check (separation warnings) ------------------------
+n_ev <- d4[, .(changes = sum(y)), by = country]
+sparse <- as.character(n_ev[changes < 15, country])
+d5 <- droplevels(d4[!as.character(country) %in% sparse])
+sparse_tab <- glm_cl(d5, fS, paste("S without sparse countries:", paste(sparse, collapse = ", ")))
+
+wb5 <- openxlsx::createWorkbook()
+for (nm in c("ri_timing", "ri_size", "sparse_check", "events_by_country")) openxlsx::addWorksheet(wb5, nm)
+openxlsx::writeData(wb5, "ri_timing", ri_tab)
+openxlsx::writeData(wb5, "ri_size", ri_size)
+openxlsx::writeData(wb5, "sparse_check", sparse_tab)
+openxlsx::writeData(wb5, "events_by_country", n_ev[order(changes)])
+openxlsx::saveWorkbook(wb5, file.path(out_dir, "step05_randomization.xlsx"), overwrite = TRUE)
+message("step05 done.")
+} else message("step05 skipped (step05_randomization.xlsx exists).")
+
+# =====================================================================
+# step06: Robustness - Cyprus coded as having no indexation before 2018
+#   The private-sector cost-of-living allowance was suspended in 2013 and
+#   partially reinstated (one payment a year) under a 2017 agreement.
+#   Timing: regime-specific slopes with country FE, clustered SE + wild
+#   score bootstrap (B = 9999); GLMM check. Size: pass-through by regime.
+# Expected run time: about 3-8 minutes.
+# =====================================================================
+
+if (!file.exists(file.path(out_dir, "step06_cyprus.xlsx"))) {   # skip if already done
+cy_switch <- 2018L * 12L                                # January 2018 as month index
+d6 <- copy(d4)
+d6[, regime6 := as.character(regime)]
+d6[as.character(country) == "Cyprus" & ym < cy_switch, regime6 := "none"]   # time-varying regime for Cyprus
+d6[, `:=`(infl_none = infl_c * (regime6 == "none"), infl_trig = infl_c * (regime6 == "trigger"),
+          infl_cal  = infl_c * (regime6 == "calendar"))]                   # same names, so formula fS is reused
+d6[, `:=`(x_trig = infl_c * (regime6 == "trigger"), x_cal = infl_c * (regime6 == "calendar"))]
+
+tab6 <- rbindlist(list(
+  glm_cl(d6, fS, "S slope by regime, Cyprus none before 2018"),
+  glm_cl(d6, fD, "D difference vs none, Cyprus none before 2018"),
+  glm_cl(d6[ym < end_main], fS, "S window to 2024-12, Cyprus none before 2018")), fill = TRUE)
+
+g6A <- fit_one(y ~ infl_none + infl_trig + infl_cal + dbin + level2 + textile + cal_m + year_f, d6,
+               "S slope by regime, Cyprus none before 2018 (GLMM check)")
+g6A <- g6A[grepl("^infl", term)]
+g6A[, `:=`(HR = exp(est), lo95 = exp(est - 1.96 * se), hi95 = exp(est + 1.96 * se), p = 2 * pnorm(-abs(est / se)))]
+
+# size of change with the time-varying regime (regime at the month of the change)
+ev6 <- merge(d3[y == 1L, .(sid = as.character(sid), spell, ym, cum_exact, infl_l1, dur = d, country, level2)],
+             sp[, .(sid, spell, pct_change)], by = c("sid", "spell"))
+ev6 <- ev6[is.finite(pct_change) & pct_change > -50]
+q6 <- quantile(ev6$pct_change, c(0.01, 0.99))
+ev6[, pct_w := pmin(pmax(pct_change, q6[1]), q6[2])]
+ev6[, regime6 := regime_of(as.character(country))]
+ev6[as.character(country) == "Cyprus" & ym < cy_switch, regime6 := "none"]
+ev6[, regime6 := factor(regime6, levels = c("none", "trigger", "calendar"))]
+ev6[, country := factor(country)]
+size6 <- tryCatch({                                     # Approach A: LMM
+  m <- lme4::lmer(pct_w ~ cum_exact:regime6 + regime6 + infl_l1 + log(dur) + level2 + (1 | country), data = ev6)
+  co <- summary(m)$coefficients
+  data.table(approach = "A: LMM", term = rownames(co), est = co[, 1], se = co[, 2])
+}, error = function(e) {                                # Approach B: OLS country FE, clustered SE
+  g <- lm(pct_w ~ cum_exact:regime6 + infl_l1 + log(dur) + level2 + country, data = ev6)
+  V <- sandwich::vcovCL(g, cluster = ev6$country)
+  data.table(approach = "B: OLS FE", term = names(coef(g)), est = coef(g), se = sqrt(diag(V)))
+})
+size6 <- size6[grepl("cum_exact|infl_l1", term)]
+size6[, `:=`(lo95 = est - 1.96 * se, hi95 = est + 1.96 * se, p = 2 * pnorm(-abs(est / se)), n = nrow(ev6))]
+
+cy_check <- d6[as.character(country) == "Cyprus", .(spell_months = .N, changes = sum(y)), by = .(regime6)]
+
+wb6 <- openxlsx::createWorkbook()
+for (nm in c("timing", "glmm_check", "size", "cyprus_months")) openxlsx::addWorksheet(wb6, nm)
+openxlsx::writeData(wb6, "timing", tab6)
+openxlsx::writeData(wb6, "glmm_check", g6A)
+openxlsx::writeData(wb6, "size", size6)
+openxlsx::writeData(wb6, "cyprus_months", cy_check)
+openxlsx::saveWorkbook(wb6, file.path(out_dir, "step06_cyprus.xlsx"), overwrite = TRUE)
+message("step06 done.")
+} else message("step06 skipped (step06_cyprus.xlsx exists).")
+
+# =====================================================================
+# step07: Additional robustness analyses
+#   R5  sample flow (rows -> agreements -> series -> spells -> changes)
+#   R1  France: excluded / separate regime; RI for Belgium + Luxembourg only
+#   R2  statutory minimum wage (SMW) controls in the hazard model (+ RI)
+#   R4  size of changes: country FE + year effects (main), wild score
+#       bootstrap, cumulative inflation only, no winsorizing, LMM check,
+#       correlations, RI with year effects
+#   R6  regime-specific calendar-month effects
+#   R9  inflation lagged 2 and 3 months
+#   R10 full coefficient tables of the main models
+# Expected run time: about 10-20 minutes.
+# =====================================================================
+
+pat_main <- "^infl|^x_|^smw|^below"                     # terms reported from each model
+
+glm_cl7 <- function(dd, f, label, pat = pat_main) {     # FE cloglog + clustered SE + wild score bootstrap
+  dd <- droplevels(dd)
+  g <- glm(f, data = dd, family = binomial(link = "cloglog"))
+  V <- sandwich::vcovCL(g, cluster = dd$country)
+  tt <- grep(pat, names(coef(g))[!is.na(coef(g))], value = TRUE)
+  out <- data.table(model = label, term = tt, est = coef(g)[tt], se = sqrt(diag(V))[tt])
+  out[, `:=`(HR = exp(est), lo95 = exp(est - 1.96 * se), hi95 = exp(est + 1.96 * se),
+             p_cluster = 2 * pnorm(-abs(est / se)), n = nrow(dd), events = sum(dd$y), countries = uniqueN(dd$country))]
+  wb <- rbindlist(lapply(tt, function(x) wild_score(dd, f, x, dd$country)))
+  if (nrow(wb)) merge(out, wb, by = "term", all.x = TRUE) else out
+}
+
+# ---- Build the step07 analysis table ----------------------------------
+d7 <- copy(d4)
+d7[, sid := as.character(sid)]
+# (a) statutory minimum wage by country-month (national currency, monthly)
+smw_c <- rates[c_type_new == "Minimum" & !is.na(geo),
+               .(smw_level = suppressWarnings(median(as.numeric(ratesmw_nat_month), na.rm = TRUE))), by = .(geo, ym)]
+smw_c <- smw_c[is.finite(smw_level) & smw_level > 0]
+setorder(smw_c, geo, ym)
+smw_c[, smw_rise := as.integer(c(FALSE, diff(smw_level) > 1e-6 * smw_level[-1]) & c(FALSE, diff(ym) == 1L)), by = geo]
+smw_r <- smw_c[, .(geo, ym, smw_rise)]
+d7 <- merge(d7, smw_r[, .(geo, ym = ym - 1L, smw_next = smw_rise)], by = c("geo", "ym"), all.x = TRUE)  # SMW rises in the month a new rate would start
+for (k in 0:2) d7 <- merge(d7, setnames(smw_r[, .(geo, ym = ym + k, smw_rise)], "smw_rise", paste0("r", k)),
+                          by = c("geo", "ym"), all.x = TRUE)
+d7[, smw_past3 := as.integer(pmax(r0, r1, r2, na.rm = TRUE) %in% 1L)]                                     # rise in the last three months
+d7[, c("r0", "r1", "r2") := NULL]
+d7[is.na(smw_next), smw_next := 0L]
+# (b) negotiated floor below the SMW in the current month (series level)
+bel <- mw[, .(sid = as.character(sid), ym, below_smw = as.integer(smw %in% 1L))]
+d7 <- merge(d7, unique(bel, by = c("sid", "ym")), by = c("sid", "ym"), all.x = TRUE)
+d7[is.na(below_smw), below_smw := 0L]
+# (c) lagged inflation 2 and 3 months
+d7 <- merge(d7, hicp[, .(geo, ym = ym + 2L, infl_l2 = infl)], by = c("geo", "ym"), all.x = TRUE)
+d7 <- merge(d7, hicp[, .(geo, ym = ym + 3L, infl_l3 = infl)], by = c("geo", "ym"), all.x = TRUE)
+setorder(d7, sid, spell, d)
+d7[, country := factor(as.character(country))]
+d7[, regime := factor(as.character(regime), levels = c("none", "trigger", "calendar"))]
+
+set_infl <- function(dt, v) {                           # regime slopes from a chosen inflation measure
+  dt[, infl_c := get(v) / 5]
+  dt[, `:=`(infl_none = infl_c * (regime == "none"), infl_trig = infl_c * (regime == "trigger"),
+            infl_cal = infl_c * (regime == "calendar"), x_trig = infl_c * (regime == "trigger"),
+            x_cal = infl_c * (regime == "calendar"))]
+  dt[, `:=`(infl_beLU = infl_c * (country %in% c("Belgium", "Luxembourg")), infl_FR = infl_c * (country == "France"))]
+  dt
+}
+d7 <- set_infl(d7, "infl_l1")
+
+# ---- definitions shared by step07 and step08 --------------------------------
+fS_txt  <- paste("y ~ infl_none + infl_trig + infl_cal +", ctrl)
+fS2_txt <- paste("y ~ infl_none + infl_beLU + infl_FR + infl_cal +", ctrl)
+smw_past <- "smw_past3 + below_smw"
+smw_all  <- "smw_next + smw_past3 + below_smw"
+
+ev7 <- merge(d3[y == 1L, .(sid = as.character(sid), spell, ym, cum_exact, infl_l1, dur = d, country, level2, geo)],
+             sp[, .(sid, spell, pct_change)], by = c("sid", "spell"))
+ev7 <- ev7[is.finite(pct_change) & pct_change > -50]
+q7 <- quantile(ev7$pct_change, c(0.01, 0.99))
+ev7[, pct_w := pmin(pmax(pct_change, q7[1]), q7[2])]
+ev7[, regime := factor(regime_of(as.character(country)), levels = c("none", "trigger", "calendar"))]
+ev7[, year_f := factor((ym + 1L) %/% 12L)]
+ev7[, country := factor(as.character(country))]
+ev7[, `:=`(cum_none = cum_exact * (regime == "none"), cum_trig = cum_exact * (regime == "trigger"),
+           cum_cal = cum_exact * (regime == "calendar"), dx_trig = cum_exact * (regime == "trigger"),
+           dx_cal = cum_exact * (regime == "calendar"))]
+
+wild_score_lm <- function(dd, f, term, cl, B = B_boot, seed = 2026L) {   # wild score bootstrap for OLS
+  X <- model.matrix(f, dd); y <- model.response(model.frame(f, dd))
+  k <- match(term, colnames(X)); if (is.na(k)) return(NULL)
+  Xr <- X[, -k, drop = FALSE]
+  qr_r <- qr(Xr); keep <- qr_r$pivot[seq_len(qr_r$rank)]; Xr <- Xr[, keep, drop = FALSE]
+  r <- drop(y - Xr %*% qr.coef(qr(Xr), y))              # restricted residuals
+  A <- crossprod(X[, k], Xr) %*% solve(crossprod(Xr))
+  ci <- X[, k] * r - drop((Xr * r) %*% t(A))
+  cg <- rowsum(ci, cl)[, 1]
+  T0 <- sum(cg)^2 / sum(cg^2)
+  set.seed(seed)
+  webb <- c(-sqrt(1.5), -1, -sqrt(0.5), sqrt(0.5), 1, sqrt(1.5))
+  V <- matrix(sample(webb, length(cg) * B, replace = TRUE), nrow = length(cg))
+  cgv <- cg * V
+  data.table(term = term, p_wild = mean(colSums(cgv)^2 / colSums(cgv^2) >= T0), B = B)
+}
+lm_cl7 <- function(dd, f, label, pat = "^cum|^dx_|infl_l1") {
+  dd <- droplevels(dd)
+  g <- lm(f, data = dd)
+  V <- sandwich::vcovCL(g, cluster = dd$country)
+  tt <- grep(pat, names(coef(g))[!is.na(coef(g))], value = TRUE)
+  out <- data.table(model = label, term = tt, est = coef(g)[tt], se = sqrt(diag(V))[tt])
+  out[, `:=`(lo95 = est - 1.96 * se, hi95 = est + 1.96 * se, p_cluster = 2 * pnorm(-abs(est / se)), n = nrow(dd))]
+  wb <- rbindlist(lapply(tt, function(x) wild_score_lm(dd, f, x, dd$country)))
+  if (nrow(wb)) merge(out, wb, by = "term", all.x = TRUE) else out
+}
+fe_rhs <- "infl_l1 + log(dur) + level2 + country + year_f"
+
+run_step07 <- !file.exists(file.path(out_dir, "step07_revision.xlsx"))   # skip if already done
+if (run_step07) {
+# ---- R5 sample flow -----------------------------------------------------
+lc <- sp[left_cens == 1L]
+ev_all <- merge(d3[y == 1L, .(sid = as.character(sid), spell, country)], sp[, .(sid, spell, pct_change)], by = c("sid", "spell"))
+drop11 <- ev_all[!(is.finite(pct_change) & pct_change > -50)]
+flow <- data.table(step = c(
+  "Rate-month rows in the database (lowest and highest rates)", "  of which lowest-rate rows", "  of which highest-rate rows",
+  "Collective agreements", "Lowest-rate series (agreement x sub-series)",
+  "Series with at least one positive rate, Jan 2015-Dec 2025", "Series-months with a positive rate in the window",
+  "Spells (all)", "  left-censored: first spell of a series", "  left-censored: spell after a gap",
+  "Spells with observed start", "  ending with an observed change", "  right-censored",
+  "Spells reaching month 12 (risk set at 12)", "Spell-months used in hazard models",
+  "Observed changes with a size", "  excluded (fall > 50 per cent or not finite)", "Changes used in size models"),
+  value = c(nrow(rates), rates[c_type_new == "Minimum", .N], rates[c_type_new == "Maximum", .N],
+            uniqueN(agr$c_identifier_pbi), rates[c_type_new == "Minimum", uniqueN(sid)],
+            uniqueN(mw$sid), nrow(mw),
+            nrow(sp), lc[spell == 1L, .N], lc[spell > 1L, .N],
+            sp[left_cens == 0L, .N], sp[left_cens == 0L & event == 1L, .N], sp[left_cens == 0L & event == 0L, .N],
+            pm[d == 12L, .N], nrow(pm), nrow(ev_all), nrow(drop11), nrow(ev_all) - nrow(drop11)))
+drop11_tab <- drop11[, .(changes = .N, min_pct = round(min(pct_change, na.rm = TRUE), 1)), by = country]
+
+# ---- R1 France ------------------------------------------------------------
+d7noFR <- droplevels(d7[country != "France"])
+fr_tab <- rbindlist(list(
+  glm_cl7(d7noFR, as.formula(fS_txt), "France excluded: slopes by regime (trigger = BE, LU)"),
+  glm_cl7(d7noFR, as.formula(paste("y ~ infl_c + x_trig + x_cal +", ctrl)), "France excluded: difference vs none"),
+  glm_cl7(d7, as.formula(fS2_txt), "France as separate regime")), fill = TRUE)
+ri_belu <- run_ri(d7noFR, paste("x_cal +", ctrl), c("Belgium", "Luxembourg"),
+                  setdiff(sort(unique(as.character(d7noFR$country))), cal_obs), "timing: BE+LU vs none, France excluded")
+
+# ---- R2 statutory minimum wage controls ------------------------------------
+smw_tab <- rbindlist(list(
+  glm_cl7(d7, as.formula(paste("y ~ infl_c +", smw_past, "+", ctrl)), "Pooled + past SMW rises + floor below SMW"),
+  glm_cl7(d7, as.formula(paste("y ~ infl_none + infl_trig + infl_cal +", smw_past, "+", ctrl)), "Regimes + past SMW rises + floor below SMW"),
+  glm_cl7(d7, as.formula(paste("y ~ infl_c + x_trig + x_cal +", smw_past, "+", ctrl)), "Differences + past SMW rises + floor below SMW"),
+  glm_cl7(d7, as.formula(paste("y ~ infl_none + infl_trig + infl_cal +", smw_all, "+", ctrl)), "Regimes + SMW rises incl. same month (possible mediator)"),
+  glm_cl7(d7, as.formula(paste("y ~ infl_none + infl_beLU + infl_FR + infl_cal +", smw_all, "+", ctrl)), "BE/LU and FR apart + SMW incl. same month")), fill = TRUE)
+pool_trig <- setdiff(ctry_all, cal_obs)                 # 24 countries -> 2024 assignments
+ri_smw <- rbindlist(list(
+  run_ri(d7, paste("x_cal +", smw_past, "+", ctrl), trig_obs, pool_trig, "timing: trigger vs none, past SMW controls"),
+  run_ri(d7, paste("x_cal +", smw_all, "+", ctrl), trig_obs, pool_trig, "timing: trigger vs none, SMW controls incl. same month")))
+
+# ---- R6 regime-specific calendar-month effects -----------------------------
+d7[, cal_trig := factor(fifelse(regime == "trigger" & cal_m != "1", paste0("m", cal_m), "base"))]
+d7[, cal_cal  := factor(fifelse(regime == "calendar" & cal_m != "1", paste0("m", cal_m), "base"))]
+d7[, cal_trig := relevel(cal_trig, ref = "base")]; d7[, cal_cal := relevel(cal_cal, ref = "base")]
+cal_tab <- glm_cl7(d7, as.formula(paste("y ~ infl_none + infl_trig + infl_cal + cal_trig + cal_cal +", ctrl)),
+                   "Regimes + regime-specific calendar months")
+
+# ---- R9 inflation lags ------------------------------------------------------
+lag_tab <- rbindlist(lapply(c("infl_l2", "infl_l3"), function(v) {
+  dl <- set_infl(copy(d7[!is.na(get(v))]), v)
+  glm_cl7(dl, as.formula(fS_txt), paste("Regimes, inflation lagged", substr(v, 7, 7), "months"))
+}), fill = TRUE)
+d7 <- set_infl(d7, "infl_l1")                           # restore one-month lag
+
+# ---- R4 size of changes ---------------------------------------------------
+size_tab <- rbindlist(list(
+  lm_cl7(ev7, as.formula(paste("pct_w ~ cum_exact +", fe_rhs)), "FE + year: pooled (main)"),
+  lm_cl7(ev7, as.formula(paste("pct_w ~ cum_none + cum_trig + cum_cal +", fe_rhs)), "FE + year: by regime (main)"),
+  lm_cl7(ev7, as.formula(paste("pct_w ~ cum_exact + dx_trig + dx_cal +", fe_rhs)), "FE + year: differences vs none"),
+  lm_cl7(ev7, as.formula("pct_w ~ cum_exact + log(dur) + level2 + country + year_f"), "FE + year: cumulative inflation only"),
+  lm_cl7(ev7, as.formula("pct_w ~ cum_exact + level2 + country + year_f"), "FE + year: cumulative inflation only, no duration"),
+  lm_cl7(ev7, as.formula(paste("pct_change ~ cum_none + cum_trig + cum_cal +", fe_rhs)), "FE + year: by regime, not winsorized")), fill = TRUE)
+# LMM check with year effects (Approach A); OLS above is Approach B
+lmm_size <- tryCatch({
+  m <- lme4::lmer(pct_w ~ cum_none + cum_trig + cum_cal + infl_l1 + log(dur) + level2 + year_f + (1 | country), data = ev7)
+  co <- summary(m)$coefficients
+  data.table(model = "LMM + year: by regime", term = rownames(co), est = co[, 1], se = co[, 2])[grepl("^cum|infl_l1", term)]
+}, error = function(e) data.table(model = "LMM failed", term = conditionMessage(e)))
+cor_tab <- as.data.table(round(cor(ev7[, .(cum_exact, infl_l1, log_dur = log(dur), dur)]), 3), keep.rownames = "variable")
+# RI for size differences with year effects
+ev7[, ctry := as.character(country)]
+ri_size_coef <- function(S, lab_other_var) {
+  ev7[, trS := cum_exact * (ctry %in% S)]
+  coef(lm(as.formula(paste("pct_w ~ cum_exact + trS +", lab_other_var, "+", fe_rhs)), data = ev7))["trS"]
+}
+sets_t7 <- combn(setdiff(ctry_all, cal_obs), 3, simplify = FALSE)
+sets_c7 <- combn(setdiff(ctry_all, trig_obs), 2, simplify = FALSE)
+perm_t7 <- vapply(sets_t7, ri_size_coef, numeric(1), lab_other_var = "dx_cal")
+obs_t7  <- ri_size_coef(trig_obs, "dx_cal")
+perm_c7 <- vapply(sets_c7, ri_size_coef, numeric(1), lab_other_var = "dx_trig")
+obs_c7  <- ri_size_coef(cal_obs, "dx_trig")
+ri_size7 <- data.table(test = c("size: trigger vs none (FE + year)", "size: calendar vs none (FE + year)"),
+                       observed_diff = c(obs_t7, obs_c7),
+                       p_one_sided = c(mean(perm_t7 >= obs_t7), mean(perm_c7 >= obs_c7)),
+                       p_two_sided = c(mean(abs(perm_t7) >= abs(obs_t7)), mean(abs(perm_c7) >= abs(obs_c7))),
+                       permutations = c(length(sets_t7), length(sets_c7)))
+
+# ---- R10 full coefficient tables --------------------------------------------
+full_coef <- function(g, cl, label) {
+  V <- sandwich::vcovCL(g, cluster = cl)
+  cf <- coef(g)[!is.na(coef(g))]
+  data.table(model = label, term = names(cf), est = cf, se = sqrt(diag(V))[names(cf)])
+}
+g_main <- glm(as.formula(fS_txt), data = d7, family = binomial(link = "cloglog"))
+l_main <- lm(as.formula(paste("pct_w ~ cum_none + cum_trig + cum_cal +", fe_rhs)), data = ev7)
+full_tab <- rbindlist(list(full_coef(g_main, d7$country, "Hazard: regimes, country FE (main)"),
+                           full_coef(l_main, ev7$country, "Size: regimes, country FE + year (main)")))
+
+# ---- Write -------------------------------------------------------------------
+wb7 <- openxlsx::createWorkbook()
+sheets7 <- list(flow = flow, excluded_changes = drop11_tab, france = fr_tab, ri_france = ri_belu,
+                smw_timing = smw_tab, ri_smw = ri_smw, regime_calendar = cal_tab, lags = lag_tab,
+                size_models = size_tab, size_lmm = lmm_size, size_corr = cor_tab, ri_size = ri_size7,
+                full_coefficients = full_tab)
+for (nm in names(sheets7)) { openxlsx::addWorksheet(wb7, nm); openxlsx::writeData(wb7, nm, sheets7[[nm]]) }
+openxlsx::saveWorkbook(wb7, file.path(out_dir, "step07_revision.xlsx"), overwrite = TRUE)
+message("step07 done.")
+} else message("step07 skipped (step07_revision.xlsx exists).")
+
+# =====================================================================
+# step08: New main models, December 2024 window, wild bootstrap CIs,
+#         country-equal weights, Figures 1-3 (PNG, TIFF, PDF; 1200 dpi)
+#   Hazard main: regime slopes + past statutory minimum wage (SMW) rises
+#                + floor below SMW, country FE, calendar month and year
+#   Size main:   OLS with country and year FE, by regime
+#   Main window ends December 2024; the full window (to December 2025)
+#   is reported alongside.
+# Expected run time: about 30-45 minutes (bootstrap confidence intervals
+# need many restricted fits).
+# =====================================================================
+
+pool_trig <- setdiff(ctry_all, cal_obs)                 # 24 countries -> 2024 assignments
+pool_cal  <- setdiff(ctry_all, trig_obs)                # 23 countries -> 253 assignments
+fH_P <- as.formula(paste("y ~ infl_c +", smw_past, "+", ctrl))
+fH_S <- as.formula(paste("y ~ infl_none + infl_trig + infl_cal +", smw_past, "+", ctrl))
+fH_D <- as.formula(paste("y ~ infl_c + x_trig + x_cal +", smw_past, "+", ctrl))
+fZ_P <- as.formula(paste("pct_w ~ cum_exact +", fe_rhs))
+fZ_S <- as.formula(paste("pct_w ~ cum_none + cum_trig + cum_cal +", fe_rhs))
+fZ_D <- as.formula(paste("pct_w ~ cum_exact + dx_trig + dx_cal +", fe_rhs))
+
+win <- list(main = function(dt) dt[ym < end_main], full = function(dt) dt)   # windows (ym of the spell-month)
+
+# ---- wild bootstrap confidence interval (cloglog) -------------------------
+# Approach A: test inversion (p-value of H0: beta_k = b0 over a grid found by bisection)
+# Approach B: wild bootstrap-t interval (estimate +/- bootstrap critical value x SE), used
+#        for a term if Approach A fails
+wild_ci <- function(dd, f, term, est, se, B = B_boot, seed = 2026L, level = 0.95) {
+  dd <- droplevels(dd)
+  X <- model.matrix(f, dd); y <- dd$y; cl <- as.character(dd$country)
+  k <- match(term, colnames(X)); if (is.na(k)) return(NULL)
+  xk <- X[, k]; Xr <- X[, -k, drop = FALSE]
+  fr0 <- glm.fit(Xr, y, family = binomial(link = "cloglog"))
+  keep <- !is.na(fr0$coefficients); Xr <- Xr[, keep, drop = FALSE]; st <- fr0$coefficients[keep]
+  G <- length(unique(cl))
+  set.seed(seed)
+  webb <- c(-sqrt(1.5), -1, -sqrt(0.5), sqrt(0.5), 1, sqrt(1.5))
+  V <- matrix(sample(webb, G * B, replace = TRUE), nrow = G)   # same draws for every b0
+  alpha <- 1 - level
+  score_parts <- function(eta) {                        # efficient cluster scores at a fitted linear predictor
+    mu  <- pmin(pmax(1 - exp(-exp(eta)), 1e-10), 1 - 1e-10)
+    dmu <- pmax(exp(eta - exp(eta)), 1e-12); vv <- mu * (1 - mu)
+    r <- (y - mu) * dmu / vv; w <- dmu^2 / vv
+    if (any(!is.finite(r)) || any(!is.finite(w))) stop("non-finite weights")
+    A <- t(qr.solve(crossprod(Xr * sqrt(w)), t(crossprod(xk * w, Xr)), tol = 1e-10))
+    rowsum(xk * r - drop((Xr * r) %*% t(A)), cl)[, 1]
+  }
+  pfun <- function(b0) {                                # wild score p-value for H0: beta_k = b0
+    out <- tryCatch({
+      fr <- suppressWarnings(glm.fit(Xr, y, family = binomial(link = "cloglog"), offset = b0 * xk, start = st,
+                                     control = glm.control(maxit = 100)))
+      if (!fr$converged) fr <- suppressWarnings(glm.fit(Xr, y, family = binomial(link = "cloglog"), offset = b0 * xk,
+                                                       control = glm.control(maxit = 100)))
+      cg <- score_parts(fr$linear.predictors)           # linear predictor includes the offset
+      cgv <- cg * V
+      mean(colSums(cgv)^2 / colSums(cgv^2) >= sum(cg)^2 / sum(cg^2))
+    }, error = function(e) NA_real_)
+    if (is.na(out)) 0 else out                          # a failed fit counts as rejection
+  }
+  yolA <- tryCatch({
+    bound <- function(dir) {                            # bisection between estimate and a rejected value
+      o <- est + dir * 3 * se; it <- 0
+      while (pfun(o) > alpha && it < 4) { o <- o + dir * 2 * se; it <- it + 1 }
+      inside <- est
+      for (i in 1:12) { mid <- (inside + o) / 2; if (pfun(mid) > alpha) inside <- mid else o <- mid }
+      (inside + o) / 2
+    }
+    if (pfun(est) <= alpha) stop("estimate itself rejected")
+    c(bound(-1), bound(1))
+  }, error = function(e) { message(term, " Approach A failed: ", conditionMessage(e)); NULL })
+  if (!is.null(yolA)) {
+    lo <- yolA[1]; hi <- yolA[2]; meth <- "A: test inversion"
+  } else {                                              # Approach B: wild bootstrap-t at the unrestricted fit
+    fu <- glm.fit(X[, c(k, which(colnames(X) %in% colnames(Xr)))], y, family = binomial(link = "cloglog"))
+    cg <- score_parts(fu$linear.predictors)
+    cgv <- cg * V
+    crit <- sqrt(quantile(colSums(cgv)^2 / colSums(cgv^2), level))
+    lo <- est - crit * se; hi <- est + crit * se; meth <- "B: bootstrap-t"
+  }
+  data.table(term = term, est = est, wild_lo = lo, wild_hi = hi, HR = exp(est), HR_wild_lo = exp(lo),
+             HR_wild_hi = exp(hi), method = meth, B = B)
+}
+
+# ---- wild bootstrap confidence interval by test inversion (OLS) --------
+wild_ci_lm <- function(dd, f, term, est, se, B = B_boot, seed = 2026L, level = 0.95) {
+  dd <- droplevels(dd)
+  X <- model.matrix(f, dd); y <- model.response(model.frame(f, dd)); cl <- as.character(dd$country)
+  k <- match(term, colnames(X)); if (is.na(k)) return(NULL)
+  xk <- X[, k]; Xr <- X[, -k, drop = FALSE]
+  q <- qr(Xr); Xr <- Xr[, q$pivot[seq_len(q$rank)], drop = FALSE]; q <- qr(Xr)
+  ry <- qr.resid(q, y); rx <- qr.resid(q, xk)           # residual maker applied once
+  A <- crossprod(xk, Xr) %*% solve(crossprod(Xr))
+  G <- length(unique(cl))
+  set.seed(seed)
+  webb <- c(-sqrt(1.5), -1, -sqrt(0.5), sqrt(0.5), 1, sqrt(1.5))
+  V <- matrix(sample(webb, G * B, replace = TRUE), nrow = G)
+  pfun <- function(b0) {
+    r <- ry - b0 * rx                                  # restricted residuals under beta_k = b0
+    cg <- rowsum(xk * r - drop((Xr * r) %*% t(A)), cl)[, 1]
+    cgv <- cg * V
+    mean(colSums(cgv)^2 / colSums(cgv^2) >= sum(cg)^2 / sum(cg^2))
+  }
+  alpha <- 1 - level
+  bound <- function(dir) {
+    out <- est + dir * 3 * se; it <- 0
+    while (pfun(out) > alpha && it < 6) { out <- out + dir * 2 * se; it <- it + 1 }
+    inside <- est
+    for (i in 1:20) { mid <- (inside + out) / 2; if (pfun(mid) > alpha) inside <- mid else out <- mid }
+    (inside + out) / 2
+  }
+  data.table(term = term, est = est, wild_lo = bound(-1), wild_hi = bound(1), B = B)
+}
+
+# ---- RI for size differences (any window) --------------------------------
+ri_size_w <- function(ev, label) {
+  ev <- droplevels(copy(ev)); ev[, ctry := as.character(country)]
+  one <- function(S, other) {
+    ev[, trS := cum_exact * (ctry %in% S)]
+    coef(lm(as.formula(paste("pct_w ~ cum_exact + trS +", other, "+", fe_rhs)), data = ev))["trS"]
+  }
+  pt <- vapply(combn(pool_trig, 3, simplify = FALSE), one, numeric(1), other = "dx_cal"); ot <- one(trig_obs, "dx_cal")
+  pc <- vapply(combn(pool_cal, 2, simplify = FALSE), one, numeric(1), other = "dx_trig"); oc <- one(cal_obs, "dx_trig")
+  data.table(window = label, test = c("size: trigger vs none", "size: calendar vs none"), observed_diff = c(ot, oc),
+             p_one_sided = c(mean(pt >= ot), mean(pc >= oc)), p_two_sided = c(mean(abs(pt) >= abs(ot)), mean(abs(pc) >= abs(oc))),
+             permutations = c(length(pt), length(pc)))
+}
+
+dhm <- droplevels(win$main(d7)); dzm <- droplevels(win$main(ev7))   # main-window data (used by step08 and step09)
+run_step08 <- !file.exists(file.path(out_dir, "step08_main.xlsx"))   # skip if already done
+if (run_step08) {
+# ---- Estimate in both windows ---------------------------------------------
+haz8 <- list(); ri8 <- list(); size8 <- list(); risz8 <- list()
+for (wn in names(win)) {
+  dh <- droplevels(win[[wn]](d7))
+  dz <- droplevels(win[[wn]](ev7))
+  haz8[[wn]] <- cbind(window = wn, rbindlist(list(
+    glm_cl7(dh, fH_P, "Hazard pooled"), glm_cl7(dh, fH_S, "Hazard by regime"), glm_cl7(dh, fH_D, "Hazard differences vs none")), fill = TRUE))
+  ri8[[wn]] <- cbind(window = wn, rbindlist(list(
+    run_ri(dh, paste("x_cal +", smw_past, "+", ctrl), trig_obs, pool_trig, "timing: trigger vs none"),
+    run_ri(dh, paste("x_trig +", smw_past, "+", ctrl), cal_obs, pool_cal, "timing: calendar vs none"))))
+  size8[[wn]] <- cbind(window = wn, rbindlist(list(
+    lm_cl7(dz, fZ_P, "Size pooled"), lm_cl7(dz, fZ_S, "Size by regime"), lm_cl7(dz, fZ_D, "Size differences vs none")), fill = TRUE))
+  risz8[[wn]] <- ri_size_w(dz, wn)
+}
+haz8 <- rbindlist(haz8, fill = TRUE); ri8 <- rbindlist(ri8, fill = TRUE)
+size8 <- rbindlist(size8, fill = TRUE); risz8 <- rbindlist(risz8, fill = TRUE)
+
+# ---- Wild bootstrap confidence intervals (main window only) ---------------
+ci_targets <- list(list(fH_P, "infl_c", "Hazard pooled"), list(fH_S, "infl_none", "Hazard by regime"),
+                   list(fH_S, "infl_trig", "Hazard by regime"), list(fH_S, "infl_cal", "Hazard by regime"),
+                   list(fH_D, "x_trig", "Hazard differences vs none"), list(fH_D, "x_cal", "Hazard differences vs none"))
+ci_h <- rbindlist(lapply(ci_targets, function(z) {
+  r <- haz8[window == "main" & model == z[[3]] & term == z[[2]]]
+  cbind(model = z[[3]], wild_ci(dhm, z[[1]], z[[2]], r$est, r$se))
+}))
+ciz_targets <- list(list(fZ_P, "cum_exact", "Size pooled"), list(fZ_S, "cum_none", "Size by regime"),
+                    list(fZ_S, "cum_trig", "Size by regime"), list(fZ_S, "cum_cal", "Size by regime"),
+                    list(fZ_D, "dx_trig", "Size differences vs none"), list(fZ_D, "dx_cal", "Size differences vs none"))
+ci_z <- rbindlist(lapply(ciz_targets, function(z) {
+  r <- size8[window == "main" & model == z[[3]] & term == z[[2]]]
+  cbind(model = z[[3]], wild_ci_lm(dzm, z[[1]], z[[2]], r$est, r$se))
+}))
+
+# ---- Country-equal weights (main window) -----------------------------------
+dhm[, wt := 1 / .N, by = country]; dhm[, wt := wt / mean(wt)]
+dzm[, wt := 1 / .N, by = country]; dzm[, wt := wt / mean(wt)]
+gw <- suppressWarnings(glm(fH_S, data = dhm, weights = wt, family = binomial(link = "cloglog")))   # Approach A: weighted GLM
+Vw <- sandwich::vcovCL(gw, cluster = dhm$country)
+lw <- lm(fZ_S, data = dzm, weights = wt)
+Vl <- sandwich::vcovCL(lw, cluster = dzm$country)
+tw <- c("infl_none", "infl_trig", "infl_cal"); tz <- c("cum_none", "cum_trig", "cum_cal")
+weighted <- rbind(
+  data.table(model = "Hazard by regime, country-equal weights", term = tw, est = coef(gw)[tw], se = sqrt(diag(Vw))[tw]),
+  data.table(model = "Size by regime, country-equal weights", term = tz, est = coef(lw)[tz], se = sqrt(diag(Vl))[tz]))
+weighted[, `:=`(lo95 = est - 1.96 * se, hi95 = est + 1.96 * se, HR = fifelse(grepl("^infl", term), exp(est), NA_real_))]
+
+# ---- Figure 2 data: predicted hazard by regime at 1, 5, 10 per cent -------
+g_fig <- glm(fH_S, data = dhm, family = binomial(link = "cloglog"))
+std8 <- rbindlist(lapply(c("none", "trigger"), function(rg) {
+  rbindlist(lapply(c(1, 5, 10), function(iv) {
+    nd <- copy(dhm[regime == rg & d <= 36]); nd[, infl_l1 := iv]; nd <- set_infl(nd, "infl_l1")
+    nd[, h := predict(g_fig, newdata = nd, type = "response")]
+    nd[, .(hazard = mean(h)), by = d][, `:=`(inflation = paste0(iv, "%"), regime = rg)]
+  }))
+}))
+
+# ---- Write -------------------------------------------------------------------
+wb8 <- openxlsx::createWorkbook()
+sheets8 <- list(hazard = haz8, ri_hazard = ri8, ci_hazard_wild = ci_h, size = size8, ri_size = risz8,
+                ci_size_wild = ci_z, weighted = weighted, fig2_data = std8)
+for (nm in names(sheets8)) { openxlsx::addWorksheet(wb8, nm); openxlsx::writeData(wb8, nm, sheets8[[nm]]) }
+openxlsx::saveWorkbook(wb8, file.path(out_dir, "step08_main.xlsx"), overwrite = TRUE)
+message("step08 done.")
+} else {                                                # reload the Figure 2 data
+  std8 <- as.data.table(openxlsx::read.xlsx(file.path(out_dir, "step08_main.xlsx"), sheet = "fig2_data"))
+  message("step08 skipped (step08_main.xlsx exists); Figure 2 data reloaded.")
+}
+
+# =====================================================================
+# step09: Additional robustness analyses (main window, January 2015-December 2024
+#         unless stated otherwise)
+#   R1 leave-one-country-out for the regime model (26 fits)
+#   R2 main-window descriptives: Table 1 by country, month-12 hazard, January share
+#   R3 month-6 hazard by country
+#   R4 extended duration bins (separate months 36 and 48)
+#   R5 raw values of the 11 excluded falls
+#   R6 trimmed (instead of winsorized) size models
+#   R7 wild bootstrap p-values for the country-equal-weight models; VIF in the size model
+#   R9 country-specific inflation slopes (Figure 3) re-estimated in the main window
+#      with the statutory minimum wage indicators
+# Expected run time: about 15-40 minutes (R9 mixed model is the slowest part).
+# =====================================================================
+
+run_step09 <- !file.exists(file.path(out_dir, "step09_review2.xlsx"))   # skip if already done
+if (run_step09) {
+hr_tab <- function(g, cl, tt) {                         # hazard ratios with clustered CI
+  V <- sandwich::vcovCL(g, cluster = cl)
+  tt <- intersect(tt, names(coef(g))[!is.na(coef(g))])
+  b <- coef(g)[tt]; se <- sqrt(diag(V))[tt]
+  data.table(term = tt, HR = exp(b), lo95 = exp(b - 1.96 * se), hi95 = exp(b + 1.96 * se))
+}
+
+# ---- R1 leave-one-country-out, regime model ------------------------------------
+loo9 <- rbindlist(lapply(c("(none)", sort(unique(as.character(dhm$country)))), function(cn) {
+  dd <- droplevels(if (cn == "(none)") dhm else dhm[country != cn])
+  g <- suppressWarnings(glm(fH_S, data = dd, family = binomial(link = "cloglog")))
+  out <- hr_tab(g, dd$country, c("infl_none", "infl_trig", "infl_cal"))
+  wb <- rbindlist(lapply(c("infl_none", "infl_trig"), function(x) wild_score(dd, fH_S, x, dd$country)))
+  out <- merge(out, wb[, .(term, p_wild)], by = "term", all.x = TRUE)
+  cbind(dropped = cn, regime_dropped = if (cn == "(none)") "-" else regime_of(cn), out)
+}), fill = TRUE)
+loo_range <- loo9[dropped != "(none)", .(min_HR = min(HR), max_HR = max(HR),
+                                         dropped_at_min = dropped[which.min(HR)], dropped_at_max = dropped[which.max(HR)],
+                                         max_p_wild = max(p_wild, na.rm = TRUE)), by = term]
+
+# ---- R2 main-window descriptives ---------------------------------------------------
+t1_main <- dhm[, .(series = uniqueN(sid), spells_observed_start = uniqueN(paste(sid, spell)),
+                   spell_months = .N, changes = sum(y)), by = .(country = as.character(country))]
+med_main <- dhm[y == 1L, .(median_duration_completed = as.numeric(median(d))), by = .(country = as.character(country))]
+t1_main <- merge(t1_main, med_main, by = "country", all.x = TRUE)
+t1_main[, regime := regime_of(country)]
+setorder(t1_main, country)
+t1_main <- rbind(t1_main, data.table(country = "Total", series = uniqueN(dhm$sid),
+                                     spells_observed_start = uniqueN(dhm[, paste(sid, spell)]), spell_months = nrow(dhm),
+                                     changes = sum(dhm$y), median_duration_completed = as.numeric(median(dhm[y == 1L, d])),
+                                     regime = "-"), fill = TRUE)
+jan_share <- function(dt) mean(((dt[y == 1L, ym] + 1L) %% 12L) == 0L)   # change takes effect in the month after ym
+stats9 <- data.table(
+  window = c("full (to Dec 2025)", "main (to Dec 2024)"),
+  at_risk_month12 = c(pm[d == 12L, .N], dhm[d == 12L, .N]),
+  changes_month12 = c(pm[d == 12L, sum(y)], dhm[d == 12L, sum(y)]),
+  share_changes_in_january = c(jan_share(pm), jan_share(dhm)),
+  changes = c(sum(pm$y), sum(dhm$y)))
+stats9[, hazard_month12 := changes_month12 / at_risk_month12]
+
+# ---- R3 month-6 hazard by country ------------------------------------------------
+m6 <- rbind(
+  pm[d == 6L, .(window = "full", at_risk = .N, changes = sum(y)), by = .(country = as.character(country))],
+  dhm[d == 6L, .(window = "main", at_risk = .N, changes = sum(y)), by = .(country = as.character(country))])
+m6[, hazard_month6 := changes / at_risk]
+m6_tot <- m6[, .(changes_month6 = sum(changes)), by = window]
+m6 <- merge(m6, m6_tot, by = "window")
+m6[, share_of_month6_changes := changes / changes_month6]
+setorder(m6, window, -changes)
+
+# ---- R4 extended duration bins ----------------------------------------------------
+dhm[, dbin2 := cut(d, c(0, 5, 6, 11, 12, 23, 24, 35, 36, 47, 48, Inf),
+                   labels = c("1-5", "6", "7-11", "12", "13-23", "24", "25-35", "36", "37-47", "48", "49+"))]
+f_db2 <- as.formula(paste("y ~ infl_none + infl_trig + infl_cal +", smw_past, "+", sub("dbin", "dbin2", ctrl)))
+db2 <- glm_cl7(dhm, f_db2, "Regimes, duration bins with separate months 36 and 48")
+g_db2 <- suppressWarnings(glm(f_db2, data = dhm, family = binomial(link = "cloglog")))
+db2_bins <- hr_tab(g_db2, dhm$country, grep("^dbin2", names(coef(g_db2)), value = TRUE))
+
+# ---- R5 raw values of the excluded falls ------------------------------------------
+sp9 <- copy(sp); sp9[, sid := as.character(sid)]
+ex9 <- merge(d3[y == 1L, .(sid = as.character(sid), spell, ym)], sp9, by = c("sid", "spell"))
+ex9 <- ex9[!(is.finite(pct_change) & pct_change > -50),
+           .(country, agreement_id = id, series = sid, month_of_change = ym_lab(ym + 1L),
+             previous_rate = rate, new_rate = next_rate, pct_change = round(pct_change, 2))]
+setorder(ex9, country, month_of_change)
+
+# ---- R6 trimmed size models --------------------------------------------------------
+qm <- quantile(dzm$pct_change, c(0.01, 0.99))
+dz_tr <- droplevels(dzm[pct_change >= qm[1] & pct_change <= qm[2]])
+trim9 <- rbindlist(list(
+  lm_cl7(dz_tr, as.formula(paste("pct_change ~ cum_exact +", fe_rhs)), "Trimmed 1/99: pooled"),
+  lm_cl7(dz_tr, as.formula(paste("pct_change ~ cum_none + cum_trig + cum_cal +", fe_rhs)), "Trimmed 1/99: by regime"),
+  lm_cl7(dz_tr, as.formula(paste("pct_change ~ cum_exact + dx_trig + dx_cal +", fe_rhs)), "Trimmed 1/99: differences vs none")), fill = TRUE)
+
+# ---- R7 weighted wild score bootstrap + VIF ------------------------------------------
+wild_score_glm_w <- function(dd, f, term, cl, wts, B = B_boot, seed = 2026L) {   # weighted cloglog
+  X <- model.matrix(f, dd); y <- dd$y
+  k <- match(term, colnames(X)); if (is.na(k)) return(NULL)
+  Xr <- X[, -k, drop = FALSE]
+  fr <- suppressWarnings(glm.fit(Xr, y, weights = wts, family = binomial(link = "cloglog")))
+  keep <- !is.na(fr$coefficients); Xr <- Xr[, keep, drop = FALSE]
+  fr <- suppressWarnings(glm.fit(Xr, y, weights = wts, family = binomial(link = "cloglog"), start = fr$coefficients[keep]))
+  eta <- drop(Xr %*% fr$coefficients)
+  mu <- pmin(pmax(1 - exp(-exp(eta)), 1e-10), 1 - 1e-10)
+  dmu <- exp(eta - exp(eta)); vv <- mu * (1 - mu)
+  r <- wts * (y - mu) * dmu / vv; w <- wts * dmu^2 / vv
+  A <- t(qr.solve(crossprod(Xr * sqrt(w)), t(crossprod(X[, k] * w, Xr)), tol = 1e-10))
+  cg <- rowsum(X[, k] * r - drop((Xr * r) %*% t(A)), as.character(cl))[, 1]
+  T0 <- sum(cg)^2 / sum(cg^2)
+  set.seed(seed)
+  webb <- c(-sqrt(1.5), -1, -sqrt(0.5), sqrt(0.5), 1, sqrt(1.5))
+  V <- matrix(sample(webb, length(cg) * B, replace = TRUE), nrow = length(cg)); cgv <- cg * V
+  data.table(term = term, p_wild = mean(colSums(cgv)^2 / colSums(cgv^2) >= T0), B = B)
+}
+wild_score_lm_w <- function(dd, f, term, cl, wts, B = B_boot, seed = 2026L) {   # weighted OLS
+  X <- model.matrix(f, dd); y <- model.response(model.frame(f, dd))
+  k <- match(term, colnames(X)); if (is.na(k)) return(NULL)
+  sw <- sqrt(wts); Xr <- X[, -k, drop = FALSE]
+  q <- qr(Xr * sw); Xr <- Xr[, q$pivot[seq_len(q$rank)], drop = FALSE]
+  b <- qr.coef(qr(Xr * sw), y * sw)
+  r <- wts * drop(y - Xr %*% b)                         # weighted restricted residuals
+  A <- crossprod(X[, k] * wts, Xr) %*% solve(crossprod(Xr * sw))
+  cg <- rowsum(X[, k] * r - drop((Xr * r) %*% t(A)), as.character(cl))[, 1]
+  T0 <- sum(cg)^2 / sum(cg^2)
+  set.seed(seed)
+  webb <- c(-sqrt(1.5), -1, -sqrt(0.5), sqrt(0.5), 1, sqrt(1.5))
+  V <- matrix(sample(webb, length(cg) * B, replace = TRUE), nrow = length(cg)); cgv <- cg * V
+  data.table(term = term, p_wild = mean(colSums(cgv)^2 / colSums(cgv^2) >= T0), B = B)
+}
+dhw <- copy(dhm); dhw[, wt := 1 / .N, by = country]; dhw[, wt := wt / mean(wt)]
+dzw <- copy(dzm); dzw[, wt := 1 / .N, by = country]; dzw[, wt := wt / mean(wt)]
+w_h <- rbindlist(lapply(c("infl_none", "infl_trig", "infl_cal"), function(x)
+  tryCatch(wild_score_glm_w(dhw, fH_S, x, dhw$country, dhw$wt),
+           error = function(e) data.table(term = x, p_wild = NA_real_, note = conditionMessage(e)))), fill = TRUE)
+w_z <- rbindlist(lapply(c("cum_none", "cum_trig", "cum_cal"), function(x)
+  tryCatch(wild_score_lm_w(dzw, fZ_S, x, dzw$country, dzw$wt),
+           error = function(e) data.table(term = x, p_wild = NA_real_, note = conditionMessage(e)))), fill = TRUE)
+weighted9 <- rbind(cbind(model = "Hazard by regime, country-equal weights", w_h),
+                   cbind(model = "Size by regime, country-equal weights", w_z), fill = TRUE)
+vif_one <- function(v) {                                # VIF of one regressor given all others (incl. fixed effects)
+  oth <- setdiff(c("cum_exact", "infl_l1", "log(dur)"), v)
+  f <- as.formula(paste(if (v == "log(dur)") "log(dur)" else v, "~", paste(oth, collapse = " + "), "+ level2 + country + year_f"))
+  data.table(variable = v, VIF = 1 / (1 - summary(lm(f, data = dzm))$r.squared))
+}
+vif9 <- rbindlist(lapply(c("cum_exact", "infl_l1", "log(dur)"), vif_one))
+
+# ---- R9 country-specific slopes in the main window (Figure 3) --------------------------
+dhm[, infl_c := infl_l1 / 5]
+slopes9 <- tryCatch({                                   # Approach A: GLMM random slope by country
+  m9 <- lme4::glmer(y ~ dbin + infl_c + smw_past3 + below_smw + level2 + textile + cal_m + year_f +
+                      (1 + infl_c | country) + (1 | sid), data = dhm,
+                    family = binomial(link = "cloglog"), nAGQ = 0,
+                    control = lme4::glmerControl(optimizer = "bobyqa"))
+  re <- lme4::ranef(m9, condVar = TRUE)$country
+  pv <- attr(re, "postVar")
+  data.table(country = rownames(re), approach = "A: GLMM random slope",
+             slope = lme4::fixef(m9)["infl_c"] + re[, "infl_c"], se = sqrt(pv[2, 2, ]))
+}, error = function(e) { message("R9 Approach A failed: ", conditionMessage(e)); NULL })
+if (is.null(slopes9)) {                                 # Approach B: country-by-country GLM
+  slopes9 <- rbindlist(lapply(sort(unique(as.character(dhm$country))), function(cn) {
+    dd <- droplevels(dhm[country == cn])
+    if (sum(dd$y) < 20) return(NULL)
+    g <- tryCatch(suppressWarnings(glm(y ~ dbin + infl_c + smw_past3 + below_smw + cal_m, data = dd,
+                                       family = binomial(link = "cloglog"))), error = function(e) NULL)
+    if (is.null(g) || is.na(coef(g)["infl_c"])) return(NULL)
+    data.table(country = cn, approach = "B: separate GLM", slope = coef(g)["infl_c"],
+               se = sqrt(diag(sandwich::vcovCL(g, cluster = dd$sid)))["infl_c"])
+  }))
+}
+slopes9[, `:=`(HR = exp(slope), lo95 = exp(slope - 1.96 * se), hi95 = exp(slope + 1.96 * se))]
+slopes9 <- merge(slopes9, dhm[, .(n_changes = sum(y)), by = .(country = as.character(country))], by = "country")
+setorder(slopes9, HR)
+
+# ---- Write -------------------------------------------------------------------
+wb9 <- openxlsx::createWorkbook()
+sheets9 <- list(loo_regime = loo9, loo_range = loo_range, table1_main = t1_main, stats_main = stats9,
+                month6_by_country = m6, dbin_extended = db2, dbin_extended_bins = db2_bins,
+                excluded_changes_raw = ex9, size_trimmed = trim9, weighted_wild = weighted9, vif_size = vif9,
+                country_slopes_main = slopes9)
+for (nm in names(sheets9)) { openxlsx::addWorksheet(wb9, nm); openxlsx::writeData(wb9, nm, sheets9[[nm]]) }
+openxlsx::saveWorkbook(wb9, file.path(out_dir, "step09_review2.xlsx"), overwrite = TRUE)
+message("step09 done.")
+} else {                                                # reload the Figure 3 data
+  slopes9 <- as.data.table(openxlsx::read.xlsx(file.path(out_dir, "step09_review2.xlsx"), sheet = "country_slopes_main"))
+  setorder(slopes9, HR)
+  message("step09 skipped (step09_review2.xlsx exists); Figure 3 data reloaded.")
+}
+
+# =====================================================================
+# step10: Which large changes drive the size results? (main window unless stated)
+#   (a) changes above the 99th percentile (the ones winsorizing caps and trimming drops)
+#   (b) all increases above 50 per cent, full period (possible currency or unit changes)
+#   (c) size models: excluding increases above 100 per cent; trimming only the top or
+#       only the bottom 1 per cent
+# Expected run time: about 1-3 minutes.
+# =====================================================================
+run_step10 <- !file.exists(file.path(out_dir, "step10_size_tails.xlsx"))   # skip if already done
+if (run_step10) {
+sp10 <- copy(sp); sp10[, sid := as.character(sid)]
+add_rates <- function(dt) {                             # attach previous and new rate to each change
+  out <- merge(dt, sp10[, .(sid, spell, agreement_id = id, previous_rate = rate, new_rate = next_rate)],
+               by = c("sid", "spell"), all.x = TRUE)
+  out[, .(country = as.character(country), agreement_id, series = sid, month_of_change = ym_lab(ym + 1L),
+          previous_rate, new_rate, ratio = round(new_rate / previous_rate, 4), pct_change = round(pct_change, 2),
+          cum_inflation = round(cum_exact, 2), spell_months = dur, regime = as.character(regime))]
+}
+q10 <- quantile(dzm$pct_change, c(0.01, 0.99))
+top1 <- add_rates(dzm[pct_change > q10[2]]); setorder(top1, -pct_change)
+bot1 <- add_rates(dzm[pct_change < q10[1]]); setorder(bot1, pct_change)
+big50 <- add_rates(ev7[pct_change > 50]); setorder(big50, -pct_change)
+tails_by_country <- rbind(top1[, .(tail = "top 1%", changes = .N, mean_pct = mean(pct_change), mean_cum = mean(cum_inflation)), by = country],
+                          bot1[, .(tail = "bottom 1%", changes = .N, mean_pct = mean(pct_change), mean_cum = mean(cum_inflation)), by = country])
+fZ_S10 <- as.formula(paste("pct_w ~ cum_none + cum_trig + cum_cal +", fe_rhs))
+fZ_P10 <- as.formula(paste("pct_w ~ cum_exact +", fe_rhs))
+dz_a <- droplevels(dzm[pct_change <= 100])                       # (c1) drop increases above 100%
+dz_t <- droplevels(dzm[pct_change <= q10[2]]); dz_t[, pct_w := pmax(pct_change, q10[1])]   # (c2) trim top, winsorize bottom
+dz_b <- droplevels(dzm[pct_change >= q10[1]]); dz_b[, pct_w := pmin(pct_change, q10[2])]   # (c3) trim bottom, winsorize top
+tails10 <- rbindlist(list(
+  lm_cl7(dz_a, fZ_P10, "Excluding increases above 100%: pooled"), lm_cl7(dz_a, fZ_S10, "Excluding increases above 100%: by regime"),
+  lm_cl7(dz_t, fZ_P10, "Top 1% trimmed: pooled"), lm_cl7(dz_t, fZ_S10, "Top 1% trimmed: by regime"),
+  lm_cl7(dz_b, fZ_P10, "Bottom 1% trimmed: pooled"), lm_cl7(dz_b, fZ_S10, "Bottom 1% trimmed: by regime")), fill = TRUE)
+wb10 <- openxlsx::createWorkbook()
+sheets10 <- list(top1_main = top1, bottom1_main = bot1, increases_over50_full = big50,
+                 tails_by_country = tails_by_country, size_tail_models = tails10,
+                 cutoffs = data.table(p01 = q10[1], p99 = q10[2], n_main = nrow(dzm)))
+for (nm in names(sheets10)) { openxlsx::addWorksheet(wb10, nm); openxlsx::writeData(wb10, nm, sheets10[[nm]]) }
+openxlsx::saveWorkbook(wb10, file.path(out_dir, "step10_size_tails.xlsx"), overwrite = TRUE)
+message("step10 done.")
+} else message("step10 skipped (step10_size_tails.xlsx exists).")
+
+# =====================================================================
+# step11: Additional robustness analyses (main window, January 2015-December 2024)
+#   R1 why 17 of the 627 series do not enter the main window
+#   R2 Netherlands: classified as calendar-based, or excluded (+ randomization inference)
+#   R3 the 11 unit changes treated as non-events in the timing model
+#   R4 duration and agreement coefficients of the main model (main window)
+#   R5 quarterly probability of a change 2023-2025 (recording lag check)
+#   R6 95% intervals for the predicted probabilities quoted in the text
+#      (9,999 draws from the clustered sampling distribution)
+# Expected run time: about 5-15 minutes.
+# =====================================================================
+run_step11 <- !file.exists(file.path(out_dir, "step11_review3.xlsx"))   # skip if already done
+if (run_step11) {
+hr11 <- function(g, cl, tt) {                           # hazard ratios with clustered CI
+  V <- sandwich::vcovCL(g, cluster = cl)
+  tt <- intersect(tt, names(coef(g))[!is.na(coef(g))])
+  b <- coef(g)[tt]; se <- sqrt(diag(V))[tt]
+  data.table(term = tt, HR = exp(b), lo95 = exp(b - 1.96 * se), hi95 = exp(b + 1.96 * se),
+             p_cluster = 2 * pnorm(-abs(b / se)))
+}
+
+# ---- R1 series that do not enter the main window ---------------------------------
+mw11 <- copy(mw); mw11[, sid := as.character(sid)]
+in_main <- unique(as.character(dhm$sid))
+miss <- mw11[!sid %in% in_main, .(first_month = ym_lab(min(ym)), last_month = ym_lab(max(ym)), months = .N,
+                                  changes_before_2025 = sum(chg & ym <= end_main), changes_all = sum(chg),
+                                  first_ym = min(ym)), by = .(country, sid)]
+miss[, reason := fifelse(first_ym > end_main, "series starts in 2025",
+                 fifelse(changes_before_2025 == 0L, "no change before 2025: only the left-censored first spell",
+                         "other (e.g. inflation data missing for the spell start)"))]
+miss[, first_ym := NULL]
+setorder(miss, reason, country)
+miss_sum <- miss[, .(series = .N), by = .(reason, country)]
+
+# ---- R2 Netherlands -------------------------------------------------------------------
+d_nl <- copy(dhm)
+d_nl[, regime := factor(fifelse(as.character(country) == "Netherlands", "calendar", as.character(regime)),
+                        levels = c("none", "trigger", "calendar"))]
+d_nl <- set_infl(d_nl, "infl_l1")
+cal_nl <- c("Cyprus", "Malta", "Netherlands")
+nl_tab <- rbindlist(list(
+  glm_cl7(d_nl, fH_S, "Netherlands classified as calendar-based"),
+  glm_cl7(droplevels(dhm[country != "Netherlands"]), fH_S, "Netherlands excluded")), fill = TRUE)
+ctry_m <- sort(unique(as.character(dhm$country)))
+ri_nl <- rbindlist(list(
+  run_ri(d_nl, paste("x_cal +", smw_past, "+", ctrl), trig_obs, setdiff(ctry_m, cal_nl),
+         "timing: trigger vs none, Netherlands calendar-based"),
+  run_ri(droplevels(dhm[country != "Netherlands"]), paste("x_cal +", smw_past, "+", ctrl), trig_obs,
+         setdiff(ctry_m, c(cal_obs, "Netherlands")), "timing: trigger vs none, Netherlands excluded")))
+
+# ---- R3 unit changes as non-events --------------------------------------------------------
+sp11 <- copy(sp); sp11[, sid := as.character(sid)]
+unit_ev <- sp11[event == 1L & (!is.finite(pct_change) | pct_change <= -50), .(sid, spell)]
+d_u <- copy(dhm)
+d_u[unit_ev, on = .(sid, spell), y := 0L]               # the month before the unit change is no longer an event
+unit_tab <- glm_cl7(d_u, fH_S, "Unit changes treated as non-events")
+unit_tab[, events_recoded := sum(dhm$y) - sum(d_u$y)]
+
+# ---- R4 full coefficients of the main model, main window ------------------------------------
+g11 <- suppressWarnings(glm(fH_S, data = dhm, family = binomial(link = "cloglog")))
+coef_main <- hr11(g11, dhm$country, grep("^dbin|^level2|^textile|^smw|^below|^infl", names(coef(g11)), value = TRUE))
+
+# ---- R5 quarterly probability of a change ---------------------------------------------------
+qtab <- d7[ym >= 2023L * 12L & ym <= 2025L * 12L + 11L,
+           .(at_risk = .N, changes = sum(y)), by = .(year = (ym + 1L) %/% 12L, quarter = ((ym + 1L) %% 12L) %/% 3L + 1L)]
+qtab[, prob_change := changes / at_risk]
+setorder(qtab, year, quarter)
+
+# ---- R6 intervals for predicted probabilities --------------------------------------------------
+b11 <- coef(g11); keep <- !is.na(b11); b11 <- b11[keep]
+V11 <- sandwich::vcovCL(g11, cluster = dhm$country)[names(b11), names(b11)]
+set.seed(2026L)
+draws <- MASS::mvrnorm(B_boot, mu = b11, Sigma = V11)  # 9,999 draws, same count as the bootstrap
+pred_ci <- rbindlist(lapply(list(list("trigger", 12:12, "month 12"), list("trigger", 13:23, "months 13-23"),
+                                 list("trigger", 1:5, "months 1-5"), list("none", 12:12, "month 12"),
+                                 list("none", 13:23, "months 13-23")), function(z) {
+  rbindlist(lapply(c(1, 5), function(iv) {
+    nd <- copy(dhm[regime == z[[1]] & d %in% z[[2]]]); nd[, infl_l1 := iv]; nd <- set_infl(nd, "infl_l1")
+    X <- model.matrix(delete.response(terms(g11)), data = nd, xlev = g11$xlevels)[, names(b11), drop = FALSE]
+    point <- mean(1 - exp(-exp(drop(X %*% b11))))
+    sims <- colMeans(1 - exp(-exp(X %*% t(draws))))
+    data.table(regime = z[[1]], months = z[[3]], inflation = paste0(iv, "%"), prob = point,
+               lo95 = quantile(sims, 0.025), hi95 = quantile(sims, 0.975), draws = B_boot)
+  }))
+}))
+
+# ---- Write -------------------------------------------------------------------
+wb11 <- openxlsx::createWorkbook()
+sheets11 <- list(series_not_in_main = miss, series_not_in_main_sum = miss_sum, netherlands = nl_tab, ri_netherlands = ri_nl,
+                 unit_changes = unit_tab, coef_main_window = coef_main, quarterly_change = qtab, pred_prob_ci = pred_ci)
+for (nm in names(sheets11)) { openxlsx::addWorksheet(wb11, nm); openxlsx::writeData(wb11, nm, sheets11[[nm]]) }
+openxlsx::saveWorkbook(wb11, file.path(out_dir, "step11_review3.xlsx"), overwrite = TRUE)
+message("step11 done.")
+} else message("step11 skipped (step11_review3.xlsx exists).")
+
+# =====================================================================
+# step12: Additional robustness analyses (main window, January 2015-December 2024)
+#   R1 France as a separate regime and Belgium + Luxembourg alone, with the
+#      statutory minimum wage indicators (wild bootstrap p and CI, randomization inference)
+#   R2 selection check for the size model: control function in the predicted
+#      probability of a change (duration and calendar month excluded from the size equation)
+#   R3 logit instead of complementary log-log
+#   R4 share of changes taking effect in January, by country
+#   R5 window ending in September 2024
+# Expected run time: about 10-15 minutes.
+# =====================================================================
+run_step12 <- !file.exists(file.path(out_dir, "step12_review4.xlsx"))   # skip if already done
+if (run_step12) {
+d12 <- copy(dhm)
+d12 <- set_infl(d12, "infl_l1")
+d12[, `:=`(x_beLU = infl_c * (country %in% c("Belgium", "Luxembourg")), x_FR = infl_c * (country == "France"))]
+ctry12 <- sort(unique(as.character(d12$country)))
+
+# ---- R1 France apart / Belgium + Luxembourg alone ---------------------------------------
+fH_S2 <- as.formula(paste("y ~ infl_none + infl_beLU + infl_FR + infl_cal +", smw_past, "+", ctrl))
+fH_D2 <- as.formula(paste("y ~ infl_c + x_beLU + x_FR + x_cal +", smw_past, "+", ctrl))
+d12nf <- droplevels(d12[country != "France"])
+fr12 <- rbindlist(list(
+  glm_cl7(d12, fH_S2, "France separate: slopes"),
+  glm_cl7(d12, fH_D2, "France separate: differences vs none"),
+  glm_cl7(d12nf, fH_S, "France excluded: slopes (trigger = BE, LU)"),
+  glm_cl7(d12nf, fH_D, "France excluded: differences vs none")), fill = TRUE)
+ci12 <- rbindlist(lapply(list(list(d12, fH_S2, "infl_beLU", "France separate: slopes"),
+                              list(d12, fH_S2, "infl_FR", "France separate: slopes"),
+                              list(d12, fH_D2, "x_beLU", "France separate: differences vs none")), function(z) {
+  r <- fr12[model == z[[4]] & term == z[[3]]]
+  cbind(model = z[[4]], wild_ci(z[[1]], z[[2]], z[[3]], r$est, r$se))
+}))
+pool_belu <- setdiff(ctry12, c(cal_obs, "France"))     # 23 countries -> 253 assignments
+ri12 <- rbindlist(list(
+  run_ri(d12, paste("x_cal + x_FR +", smw_past, "+", ctrl), c("Belgium", "Luxembourg"), pool_belu,
+         "timing: BE+LU vs none, France separate"),
+  run_ri(d12nf, paste("x_cal +", smw_past, "+", ctrl), c("Belgium", "Luxembourg"), pool_belu,
+         "timing: BE+LU vs none, France excluded")))
+
+# ---- R2 selection check for the size model ---------------------------------------------
+g12 <- suppressWarnings(glm(fH_S, data = d12, family = binomial(link = "cloglog")))
+d12[, phat := predict(g12, type = "response")]          # predicted probability of a change in that month
+dz12 <- merge(copy(dzm), d12[y == 1L, .(sid, spell, phat)], by = c("sid", "spell"))
+sel12 <- rbindlist(list(
+  lm_cl7(dz12, as.formula(paste("pct_w ~ cum_exact + phat + I(phat^2) +", fe_rhs)), "Control function: pooled", pat = "^cum|^dx_|infl_l1|phat"),
+  lm_cl7(dz12, as.formula(paste("pct_w ~ cum_none + cum_trig + cum_cal + phat + I(phat^2) +", fe_rhs)), "Control function: by regime", pat = "^cum|^dx_|infl_l1|phat"),
+  lm_cl7(dz12, as.formula(paste("pct_w ~ cum_exact + dx_trig + dx_cal + phat + I(phat^2) +", fe_rhs)), "Control function: differences vs none", pat = "^cum|^dx_|infl_l1|phat")), fill = TRUE)
+sel12[, n_matched := nrow(dz12)]
+
+# ---- R3 logit -------------------------------------------------------------------------------
+g_lg <- suppressWarnings(glm(fH_S, data = d12, family = binomial(link = "logit")))
+V_lg <- sandwich::vcovCL(g_lg, cluster = d12$country)
+t_lg <- c("infl_none", "infl_trig", "infl_cal")
+logit12 <- data.table(model = "Logit, regimes (odds ratios)", term = t_lg, OR = exp(coef(g_lg)[t_lg]),
+                      lo95 = exp(coef(g_lg)[t_lg] - 1.96 * sqrt(diag(V_lg))[t_lg]),
+                      hi95 = exp(coef(g_lg)[t_lg] + 1.96 * sqrt(diag(V_lg))[t_lg]))
+
+# ---- R4 January share by country -------------------------------------------------------------
+jan12 <- d12[y == 1L, .(changes = .N, january = sum(((ym + 1L) %% 12L) == 0L)), by = .(country = as.character(country))]
+jan12[, `:=`(share_january = january / changes, share_of_all_january = january / sum(january))]
+setorder(jan12, -january)
+
+# ---- R5 window ending September 2024 ----------------------------------------------------------
+sep12 <- glm_cl7(droplevels(d12[ym < end_main - 3L]), fH_S, "Window to September 2024")
+
+# ---- Write -------------------------------------------------------------------
+wb12 <- openxlsx::createWorkbook()
+sheets12 <- list(france = fr12, france_wild_ci = ci12, ri_belu = ri12, selection_check = sel12,
+                 logit = logit12, january_by_country = jan12, window_sep2024 = sep12)
+for (nm in names(sheets12)) { openxlsx::addWorksheet(wb12, nm); openxlsx::writeData(wb12, nm, sheets12[[nm]]) }
+openxlsx::saveWorkbook(wb12, file.path(out_dir, "step12_review4.xlsx"), overwrite = TRUE)
+message("step12 done.")
+} else message("step12 skipped (step12_review4.xlsx exists).")
+
+# =====================================================================
+# step13: Additional descriptive and robustness analyses
+#   R1 probability of a change by year and quarter (with denominators), and the
+#      monthly coverage of the raw data file (why 99,170 lowest-rate rows)
+#   R2 descriptive statistics by regime: cumulative inflation, size of changes,
+#      raw compensation ratio, real change of floors 2020-12 to 2024-12, inflation spread
+#   R3 size model variants: without log spell length and current inflation; control
+#      function with calendar-month effects in the size equation
+# Expected run time: about 2-5 minutes.
+# =====================================================================
+run_step13 <- !file.exists(file.path(out_dir, "step13_review5.xlsx"))   # skip if already done
+if (run_step13) {
+# ---- R1 probability of a change by year and quarter ---------------------------------
+yr_d7 <- d7[, .(at_risk = .N, changes = sum(y)), by = .(year = (ym + 1L) %/% 12L)][, prob := changes / at_risk]
+yr_pm <- pm[, .(at_risk = .N, changes = sum(y)), by = .(year = ym %/% 12L)][, prob := changes / at_risk]
+setorder(yr_d7, year); setorder(yr_pm, year)
+yr13 <- merge(setnames(copy(yr_d7), c("at_risk", "changes", "prob"), c("at_risk_analysis", "changes_analysis", "prob_analysis")),
+              setnames(copy(yr_pm), c("at_risk", "changes", "prob"), c("at_risk_step00", "changes_step00", "prob_step00")),
+              by = "year", all = TRUE)
+q13 <- d7[, .(at_risk = .N, changes = sum(y)), by = .(year = (ym + 1L) %/% 12L, quarter = ((ym + 1L) %% 12L) %/% 3L + 1L)]
+q13[, prob := changes / at_risk]; setorder(q13, year, quarter)
+lo <- rates[c_type_new == "Minimum"]
+cov13 <- lo[, .(rows = .N, rows_positive_rate = sum(!is.na(rate) & rate > 0)), by = .(year = ym %/% 12L)]
+setorder(cov13, year)
+cov_sum <- data.table(item = c("lowest-rate rows", "first month", "last month", "rows after December 2025",
+                               "rows without a positive rate", "rows with month missing"),
+                      value = c(nrow(lo), ym_lab(min(lo$ym, na.rm = TRUE)), ym_lab(max(lo$ym, na.rm = TRUE)),
+                                lo[ym > 2025L * 12L + 11L, .N], lo[is.na(rate) | rate <= 0, .N], lo[is.na(ym), .N]))
+
+# ---- R2 descriptive statistics by regime ----------------------------------------------------
+dz13 <- copy(dzm)
+dz13[, real_change := pct_w - cum_exact]
+desc_size <- rbind(dz13[, .(regime = "all", changes = .N, mean_cum_infl = mean(cum_exact), median_cum_infl = median(cum_exact),
+                           mean_change = mean(pct_w), median_change = median(pct_w),
+                           ratio_of_means = mean(pct_w) / mean(cum_exact), share_full_compensation = mean(pct_w >= cum_exact),
+                           median_real_change = median(real_change))],
+                   dz13[, .(changes = .N, mean_cum_infl = mean(cum_exact), median_cum_infl = median(cum_exact),
+                           mean_change = mean(pct_w), median_change = median(pct_w),
+                           ratio_of_means = mean(pct_w) / mean(cum_exact), share_full_compensation = mean(pct_w >= cum_exact),
+                           median_real_change = median(real_change)), by = .(regime = as.character(regime))])
+dh13 <- copy(dhm)
+dh13[, infl_w_country := infl_l1 - mean(infl_l1), by = country]
+dh13[, infl_w_year := infl_l1 - mean(infl_l1), by = .(year = (ym + 1L) %/% 12L)]
+desc_timing <- rbind(dh13[, .(regime = "all", countries = uniqueN(country), series = uniqueN(sid), spell_months = .N, changes = sum(y),
+                             mean_infl = mean(infl_l1), sd_infl_within_country = sd(infl_w_country), sd_infl_within_year = sd(infl_w_year),
+                             share_below_smw = mean(below_smw), share_textile = mean(textile))],
+                     dh13[, .(countries = uniqueN(country), series = uniqueN(sid), spell_months = .N, changes = sum(y),
+                             mean_infl = mean(infl_l1), sd_infl_within_country = sd(infl_w_country), sd_infl_within_year = sd(infl_w_year),
+                             share_below_smw = mean(below_smw), share_textile = mean(textile)), by = .(regime = as.character(regime))])
+# real change of floors between December 2020 and December 2024 (series observed at both dates)
+r0 <- mw[ym == 2020L * 12L + 11L, .(sid = as.character(sid), geo, country, rate0 = rate)]
+r1 <- mw[ym == 2024L * 12L + 11L, .(sid = as.character(sid), rate1 = rate)]
+rr <- merge(r0, r1, by = "sid")
+rr <- merge(rr, idx[ym == 2020L * 12L + 11L, .(geo, p0 = p)], by = "geo")
+rr <- merge(rr, idx[ym == 2024L * 12L + 11L, .(geo, p1 = p)], by = "geo")
+rr[, `:=`(nominal = 100 * (rate1 / rate0 - 1), prices = 100 * (p1 / p0 - 1))]
+rr[, real := 100 * ((rate1 / rate0) / (p1 / p0) - 1)]
+rr <- rr[is.finite(real) & nominal > -50]               # drops the unit changes
+rr[, regime := regime_of(as.character(country))]
+real13 <- rbind(rr[, .(regime = "all", series = .N, median_nominal = median(nominal), median_prices = median(prices),
+                       median_real = median(real), share_real_loss = mean(real < 0))],
+                rr[, .(series = .N, median_nominal = median(nominal), median_prices = median(prices),
+                       median_real = median(real), share_real_loss = mean(real < 0)), by = regime])
+
+# ---- R3 size model variants -------------------------------------------------------------------
+dz13[, cal_m13 := factor(((ym + 1L) %% 12L) + 1L)]      # calendar month in which the change takes effect
+d13 <- copy(dhm); d13 <- set_infl(d13, "infl_l1")
+g13 <- suppressWarnings(glm(fH_S, data = d13, family = binomial(link = "cloglog")))
+d13[, phat := predict(g13, type = "response")]
+dz13 <- merge(dz13, d13[y == 1L, .(sid, spell, phat)], by = c("sid", "spell"))
+size13 <- rbindlist(list(
+  lm_cl7(dz13, as.formula("pct_w ~ cum_exact + level2 + country + year_f"), "No log spell length, no current inflation: pooled"),
+  lm_cl7(dz13, as.formula("pct_w ~ cum_none + cum_trig + cum_cal + level2 + country + year_f"), "No log spell length, no current inflation: by regime"),
+  lm_cl7(dz13, as.formula(paste("pct_w ~ cum_exact + cal_m13 +", fe_rhs)), "Calendar-month effects in size equation: pooled"),
+  lm_cl7(dz13, as.formula(paste("pct_w ~ cum_none + cum_trig + cum_cal + phat + I(phat^2) + cal_m13 +", fe_rhs)),
+         "Control function with calendar-month effects: by regime", pat = "^cum|infl_l1|phat")), fill = TRUE)
+
+# ---- Write -------------------------------------------------------------------
+wb13 <- openxlsx::createWorkbook()
+haz13 <- dhm[d <= 48, .(at_risk = .N, events = sum(y)), by = d][, hazard := events / at_risk]   # Figure 1 values
+setorder(haz13, d)
+sheets13 <- list(fig1_hazard_main = haz13, prob_by_year = yr13, prob_by_quarter = q13, raw_coverage_by_year = cov13, raw_coverage = cov_sum,
+                 desc_size = desc_size, desc_timing = desc_timing, real_floor_2020_2024 = real13, size_variants = size13)
+for (nm in names(sheets13)) { openxlsx::addWorksheet(wb13, nm); openxlsx::writeData(wb13, nm, sheets13[[nm]]) }
+openxlsx::saveWorkbook(wb13, file.path(out_dir, "step13_review5.xlsx"), overwrite = TRUE)
+message("step13 done.")
+} else message("step13 skipped (step13_review5.xlsx exists).")
+
+# =====================================================================
+# Figures 1-3 (drawn every run; PNG, TIFF and PDF, 1200 dpi)
+# =====================================================================
+fig_dir <- file.path(base_dir, "figures")
+library(ggplot2)
+save_fig <- function(p, name, w, h) {                   # one figure in three formats
+  ggsave(file.path(fig_dir, paste0(name, ".png")),  p, width = w, height = h, units = "cm", dpi = 1200)
+  ggsave(file.path(fig_dir, paste0(name, ".tiff")), p, width = w, height = h, units = "cm", dpi = 1200, compression = "lzw")
+  ggsave(file.path(fig_dir, paste0(name, ".pdf")),  p, width = w, height = h, units = "cm")
+}
+
+# Figure 1: empirical monthly hazard by spell duration (main window, January 2015-December 2024)
+haz_m <- dhm[d <= 48, .(at_risk = .N, events = sum(y)), by = d][, hazard := events / at_risk]
+setorder(haz_m, d)
+p1 <- ggplot(haz_m, aes(x = d, y = hazard)) +
+  geom_col(width = 0.8, fill = "grey35") +
+  scale_x_continuous(breaks = seq(0, 48, 6)) +
+  labs(x = "Months since last change of the negotiated minimum rate", y = "Monthly hazard of a rate change") +
+  theme_bw(base_size = 10) + theme(panel.grid.minor = element_blank())
+save_fig(p1, "fig1_hazard_duration", 16, 9)
+
+# Figure 2: predicted monthly probability by regime (main model, window to December 2024)
+#   10 per cent is drawn with dashed outlines and labelled illustrative (extrapolation)
+std8[, inflation := factor(as.character(inflation), levels = c("1%", "5%", "10%"),
+                           labels = c("1%", "5%", "10% (illustrative)"))]
+std8[, regime := factor(as.character(regime), levels = c("none", "trigger"), labels = c("No formal indexation", "Threshold-triggered indexation"))]
+p2 <- ggplot(std8, aes(x = d, y = hazard, fill = inflation, linetype = inflation)) +
+  geom_col(position = position_dodge(width = 0.85), width = 0.8, colour = "black", linewidth = 0.1) +
+  facet_wrap(~ regime, ncol = 1) +
+  scale_fill_grey(start = 0.75, end = 0.15, name = "Inflation") +
+  scale_linetype_manual(values = c("solid", "solid", "dashed"), name = "Inflation") +
+  scale_x_continuous(breaks = seq(0, 36, 6)) +
+  labs(x = "Months since last change of the negotiated minimum rate", y = "Predicted monthly probability of a change") +
+  theme_bw(base_size = 10) + theme(panel.grid.minor = element_blank(), legend.position = "top")
+save_fig(p2, "fig2_pred_hazard", 16, 14)
+
+# Figure 3: country-specific inflation hazard ratios (random-slope mixed model,
+#   main window with statutory minimum wage indicators, from step09)
+slopes <- copy(slopes9)[n_changes > 0]                 # countries without a change in the main window are not shown
+slopes[, country := factor(as.character(country), levels = as.character(country))]
+slopes[, regime := factor(regime_of(as.character(country)), levels = c("trigger", "calendar", "none"),
+                          labels = c("Threshold-triggered indexation", "Calendar-based indexation", "No formal indexation"))]
+p3 <- ggplot(slopes, aes(x = HR, y = country, shape = regime)) +
+  geom_vline(xintercept = 1, linetype = "dashed", colour = "grey50") +
+  geom_errorbar(aes(xmin = lo95, xmax = hi95), width = 0.25, orientation = "y", colour = "grey30") +
+  geom_point(size = 1.8, fill = "white") +
+  scale_shape_manual(values = c(16, 15, 21), name = NULL) +
+  scale_x_log10() +
+  labs(x = "Hazard ratio of a rate change per +5 percentage points inflation (log scale)", y = NULL) +
+  theme_bw(base_size = 10) + theme(panel.grid.minor = element_blank(), legend.position = "top")
+save_fig(p3, "fig3_country_slopes", 16, 13)
+message("Figures done.")
